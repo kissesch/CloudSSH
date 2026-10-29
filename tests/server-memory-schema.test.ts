@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import {
-  extractDistillationJson,
   formatCurrentTimeAnchor,
   formatTimestampWithRelative,
   isSensitiveKeyOrValue,
@@ -29,11 +28,13 @@ describe('server-memory-schema', () => {
     const today = new Date('2026-03-30T09:15:00').getTime();
     const yesterday = new Date('2026-03-29T16:20:00').getTime();
     const twoDaysAgo = new Date('2026-03-28T10:00:00').getTime();
+    const threeDaysAgo = new Date('2026-03-27T10:00:00').getTime();
     const fortyDaysAgo = new Date('2026-02-18T10:00:00').getTime();
 
     expect(formatTimestampWithRelative(today, base, 'zh-CN')).toContain('今天');
     expect(formatTimestampWithRelative(yesterday, base, 'zh-CN')).toContain('昨天');
     expect(formatTimestampWithRelative(twoDaysAgo, base, 'zh-CN')).toContain('前天');
+    expect(formatTimestampWithRelative(threeDaysAgo, base, 'zh-TW')).toContain('3 天前');
     // >30 天前直接格式化日期时间，不带冗余的重复括号 (2026-02-18)
     const longAgoZh = formatTimestampWithRelative(fortyDaysAgo, base, 'zh-CN');
     expect(longAgoZh).toContain('2026-02-18');
@@ -61,6 +62,9 @@ describe('server-memory-schema', () => {
 
     const relativeShanghai = formatTimestampWithRelative(ts, ts + 3600_000, 'zh-CN', 'Asia/Shanghai');
     expect(relativeShanghai).toContain('20:00 (今天)');
+
+    const relativeTaiwan = formatTimestampWithRelative(ts, ts + 3600_000, 'zh-TW', 'Asia/Taipei');
+    expect(relativeTaiwan).toContain('20:00 (今天)');
 
     const relativeNY = formatTimestampWithRelative(ts, ts + 3600_000, 'en-US', 'America/New_York');
     expect(relativeNY).toContain('08:00 (Today)');
@@ -152,45 +156,6 @@ describe('server-memory-schema', () => {
     expect(isSensitiveKeyOrValue('normal_key', 'normal_val')).toBe(false);
   });
 
-  it('extracts distillation JSON robustly across formats and thought wrappers', () => {
-    // 1. Pure JSON
-    const pure = extractDistillationJson('{"workLog": {"title": "T1", "summary": "S1"}}');
-    expect(pure).toEqual({ workLog: { title: 'T1', summary: 'S1' } });
-
-    // 2. Markdown codeblock
-    const md = extractDistillationJson('```json\n{"workLog": {"title": "T2", "summary": "S2"}}\n```');
-    expect(md).toEqual({ workLog: { title: 'T2', summary: 'S2' } });
-
-    // 3. With <think> tag and markdown block
-    const withThinkAndMd = extractDistillationJson(
-      '<think>用户进行了硬件查看</think>\n```json\n{"workLog": {"title": "T3", "summary": "S3"}}\n```'
-    );
-    expect(withThinkAndMd).toEqual({ workLog: { title: 'T3', summary: 'S3' } });
-
-    // 4. With <thought> tag and raw JSON without codeblock
-    const withThoughtNoBlock = extractDistillationJson(
-      '<thought>分析过程如下：完成</thought>\n{"workLog": {"title": "T4", "summary": "S4"}}'
-    );
-    expect(withThoughtNoBlock).toEqual({ workLog: { title: 'T4', summary: 'S4' } });
-
-    // 5. Natural language wrapper around JSON
-    const naturalLang = extractDistillationJson(
-      '经过分析，本次任务总结如下：\n{"workLog": {"title": "T5", "summary": "S5"}}\n请查阅。'
-    );
-    expect(naturalLang).toEqual({ workLog: { title: 'T5', summary: 'S5' } });
-
-    // 6. Invalid or empty content
-    expect(extractDistillationJson('')).toBeNull();
-    expect(extractDistillationJson('not a json string')).toBeNull();
-    expect(extractDistillationJson('<think>only thought</think>')).toBeNull();
-
-    // 7. With draft inside <think> and real final JSON in markdown block outside
-    const withDraftInThink = extractDistillationJson(
-      '<think>草稿如下：\n```json\n{"workLog": {"title": "Draft", "summary": "Draft summary"}}\n```\n最终结论如下：</think>\n```json\n{"workLog": {"title": "Final", "summary": "Final summary"}}\n```'
-    );
-    expect(withDraftInThink).toEqual({ workLog: { title: 'Final', summary: 'Final summary' } });
-  });
-
   it('normalizes workLog input supporting create and update_latest modes', () => {
     const createLog = normalizeWorkLogInput({
       mode: 'create',
@@ -265,33 +230,6 @@ describe('server-memory-schema', () => {
         value: '',
       },
     });
-  });
-
-  it('supports truncate option for workLog and knowledge inputs', () => {
-    const longTitle = 'T'.repeat(WORK_LOG_TITLE_MAX_LENGTH + 20);
-    const longSummary = 'S'.repeat(WORK_LOG_SUMMARY_MAX_LENGTH + 50);
-
-    const truncatedLog = normalizeWorkLogInput(
-      { mode: 'create', title: longTitle, summary: longSummary },
-      { truncate: true }
-    );
-    expect(truncatedLog.ok).toBe(true);
-    if (truncatedLog.ok) {
-      expect([...truncatedLog.value.title].length).toBe(WORK_LOG_TITLE_MAX_LENGTH);
-      expect([...truncatedLog.value.summary].length).toBe(WORK_LOG_SUMMARY_MAX_LENGTH);
-    }
-
-    const longValue = 'V'.repeat(KNOWLEDGE_VALUE_MAX_LENGTH + 30);
-    const truncatedKnowledge = normalizeKnowledgeInput(
-      { key: 'App_Port', value: longValue },
-      { truncate: true }
-    );
-    expect(truncatedKnowledge.ok).toBe(true);
-    if (truncatedKnowledge.ok) {
-      // Key 统一转换为小写下划线
-      expect(truncatedKnowledge.value.key).toBe('app_port');
-      expect([...truncatedKnowledge.value.value].length).toBe(KNOWLEDGE_VALUE_MAX_LENGTH);
-    }
   });
 
   it('normalizes knowledge keys by lowercasing and replacing whitespace/hyphens with underscores', () => {

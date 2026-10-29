@@ -1,5 +1,8 @@
 // AI Config panel — BYOK settings for LLM API
 
+import { normalizeAIBaseUrl } from '../../src/ai-endpoint';
+import { resolveAIModelBudgets } from '../../src/ai-model-policy';
+import { responseErrorMessage } from './agent/response-errors';
 import { t, translateDocument } from './i18n';
 
 export class AIConfigPanel {
@@ -27,14 +30,16 @@ export class AIConfigPanel {
     this.modalEl.id = 'ai-config-modal';
     this.modalEl.className =
       'responsive-modal hidden fixed inset-0 z-[100] flex items-center justify-center';
+    // Static markup and trusted bundled i18n only; user config is assigned through input.value.
+    // pi-lens-ignore: no-inner-html, ts-xss-dom-sink
     this.modalEl.innerHTML = `
       <div class="modal-overlay absolute inset-0" id="ai-modal-backdrop"></div>
-      <div class="responsive-modal-panel cyber-box p-6 shadow-2xl relative z-10 w-full max-w-md mx-4">
+      <div class="responsive-modal-panel cyber-box p-6 shadow-2xl relative z-10 w-full max-w-md sm:max-w-lg mx-4">
         <div class="theme-accent-line absolute top-0 left-0 w-full h-1 bg-gradient-to-r from-transparent via-[var(--accent-secondary)] to-transparent opacity-50"></div>
         <div class="flex items-center justify-between mb-6 pb-4 border-b border-dim">
           <span class="text-xs font-bold tracking-[0.1em] text-[var(--accent-secondary)]" data-i18n="aiConfig.title">AI Agent 设置</span>
-          <button id="ai-modal-close-btn" class="text-muted hover:text-primary transition-colors cursor-pointer" type="button">
-            <span class="material-symbols-outlined" style="font-size:20px;">close</span>
+          <button id="ai-modal-close-btn" class="panel-close-btn" data-i18n-aria-label="common.close" aria-label="关闭" type="button">
+            <span class="material-symbols-outlined">close</span>
           </button>
         </div>
         <form id="ai-config-form" class="space-y-4">
@@ -44,7 +49,7 @@ export class AIConfigPanel {
               <span class="text-muted mr-2">&gt;</span>
               <input id="ai-base-url" class="terminal-input text-[13px]" placeholder="https://api.openai.com/v1" type="url" required>
             </div>
-            <div class="text-[10px] text-muted opacity-60 mt-1" data-i18n="aiConfig.compatibleHint">支持 OpenAI、DeepSeek、通义千问、Kimi、OpenRouter 等兼容接口</div>
+            <div class="text-[10px] text-muted opacity-70 mt-1.5" data-i18n="aiConfig.compatibleHint">${t('aiConfig.compatibleHint')}</div>
           </div>
           <div>
             <label class="block text-xs font-bold tracking-[0.1em] text-muted mb-2" data-i18n="aiConfig.apiKey">API 密钥</label>
@@ -57,7 +62,7 @@ export class AIConfigPanel {
           <div>
             <label class="block text-xs font-bold tracking-[0.1em] text-muted mb-2" data-i18n="aiConfig.model">模型</label>
             <div class="flex gap-2 items-center">
-              <div class="relative flex-1" id="ai-model-combobox">
+              <div class="relative flex-1 min-w-0" id="ai-model-combobox">
                 <div class="relative flex items-center">
                   <input
                     id="ai-model"
@@ -109,7 +114,22 @@ export class AIConfigPanel {
               >获取模型列表</button>
             </div>
             <div id="ai-fetch-status" class="text-[10px] mt-1 hidden"></div>
+            <div class="text-[10px] text-muted mt-1" data-i18n="aiConfig.modelDiscoveryHint">${t('aiConfig.modelDiscoveryHint')}</div>
           </div>
+          <details class="text-xs text-muted">
+            <summary class="cursor-pointer" data-i18n="aiConfig.budgets"></summary>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-3">
+              <div>
+                <label for="ai-context-window" class="block mb-2" data-i18n="aiConfig.contextWindow"></label>
+                <input id="ai-context-window" type="number" min="8192" max="1000000" step="1" placeholder="64000" class="terminal-input text-[13px]" aria-describedby="ai-budget-hint">
+              </div>
+              <div>
+                <label for="ai-max-output-tokens" class="block mb-2" data-i18n="aiConfig.maxOutputTokens"></label>
+                <input id="ai-max-output-tokens" type="number" min="256" max="128000" step="1" placeholder="8192" class="terminal-input text-[13px]" aria-describedby="ai-budget-hint">
+              </div>
+            </div>
+            <p id="ai-budget-hint" class="text-[10px] mt-2" data-i18n="aiConfig.budgetHint"></p>
+          </details>
           <div class="pt-2 space-y-2">
             <div id="ai-config-error" class="text-[var(--error)] text-[11px] hidden"></div>
             <div id="ai-config-success" class="text-[var(--accent)] text-[11px] hidden"></div>
@@ -228,17 +248,11 @@ export class AIConfigPanel {
   }
 
   private isSameBaseUrl(urlA: string, urlB: string): boolean {
-    const normalize = (u: string) => {
-      let s = u.trim().replace(/\/+$/, '');
-      if (s.endsWith('/chat/completions')) {
-        s = s.slice(0, -'/chat/completions'.length).replace(/\/+$/, '');
-      }
-      if (s.endsWith('/models')) {
-        s = s.slice(0, -'/models'.length).replace(/\/+$/, '');
-      }
-      return s.toLowerCase();
-    };
-    return Boolean(urlA && urlB && normalize(urlA) === normalize(urlB));
+    try {
+      return normalizeAIBaseUrl(urlA) === normalizeAIBaseUrl(urlB);
+    } catch {
+      return false;
+    }
   }
 
   private updateClearButtonVisibility(): void {
@@ -385,6 +399,10 @@ export class AIConfigPanel {
           const hintEl = this.modalEl?.querySelector('#ai-key-hint');
           if (baseUrlEl) baseUrlEl.value = data.base_url || '';
           if (modelEl) modelEl.value = data.model || '';
+          const contextEl = this.modalEl?.querySelector('#ai-context-window') as HTMLInputElement;
+          const outputEl = this.modalEl?.querySelector('#ai-max-output-tokens') as HTMLInputElement;
+          if (contextEl) contextEl.value = data.context_window == null ? '' : String(data.context_window);
+          if (outputEl) outputEl.value = data.max_output_tokens == null ? '' : String(data.max_output_tokens);
           this.savedBaseUrl = data.base_url || '';
           this.hasConfiguredKey = Boolean(data.api_key_last4);
           if (hintEl && data.api_key_last4) {
@@ -412,6 +430,10 @@ export class AIConfigPanel {
       return;
     }
 
+    let root: string;
+    try { root = normalizeAIBaseUrl(baseUrl); }
+    catch { this.showFetchStatus(responseErrorMessage('responses_address'), true); return; }
+
     // 若未填 apiKey 且此前未配置过有效密钥，才强制要求填写
     if (!apiKey && !this.hasConfiguredKey) {
       this.showFetchStatus(t('aiConfig.credentialsRequired'), true);
@@ -430,7 +452,7 @@ export class AIConfigPanel {
     this.showFetchStatus(t('aiConfig.loadingModels'));
 
     try {
-      const body: { base_url: string; api_key?: string } = { base_url: baseUrl };
+      const body: { base_url: string; api_key?: string } = { base_url: root };
       if (apiKey) {
         body.api_key = apiKey;
       }
@@ -444,7 +466,7 @@ export class AIConfigPanel {
       const data = (await res.json()) as any;
 
       if (data.error) {
-        this.showFetchStatus(data.error, true);
+        this.showFetchStatus(data.code ? responseErrorMessage(data.code) : data.error, true);
         return;
       }
 
@@ -497,7 +519,7 @@ export class AIConfigPanel {
     const apiKeyEl = this.modalEl?.querySelector('#ai-api-key') as HTMLInputElement | null;
     const modelEl = this.modalEl?.querySelector('#ai-model') as HTMLInputElement | null;
 
-    const baseUrl = baseUrlEl?.value.trim() || '';
+    let baseUrl = baseUrlEl?.value.trim() || '';
     const apiKey = apiKeyEl?.value.trim() || '';
     const model = modelEl?.value.trim() || '';
 
@@ -515,10 +537,33 @@ export class AIConfigPanel {
       return;
     }
 
+    try { baseUrl = normalizeAIBaseUrl(baseUrl); }
+    catch {
+      if (errorEl) { errorEl.textContent = responseErrorMessage('responses_address'); errorEl.classList.remove('hidden'); }
+      return;
+    }
+    if (!apiKey && this.hasConfiguredKey && !this.isSameBaseUrl(baseUrl, this.savedBaseUrl)) {
+      if (errorEl) { errorEl.textContent = t('aiConfig.urlChangedKeyRequired'); errorEl.classList.remove('hidden'); }
+      return;
+    }
+
+    const contextEl = this.modalEl?.querySelector('#ai-context-window') as HTMLInputElement;
+    const outputEl = this.modalEl?.querySelector('#ai-max-output-tokens') as HTMLInputElement;
+    const budgets = {
+      context_window: contextEl.value === '' ? null : contextEl.valueAsNumber,
+      max_output_tokens: outputEl.value === '' ? null : outputEl.valueAsNumber,
+    };
+    try { resolveAIModelBudgets(budgets); }
+    catch {
+      if (errorEl) { errorEl.textContent = responseErrorMessage('responses_limits'); errorEl.classList.remove('hidden'); }
+      return;
+    }
     try {
-      const body: { base_url: string; model: string; api_key?: string } = {
+      const body: { base_url: string; model: string; api_key?: string;
+        context_window: number | null; max_output_tokens: number | null } = {
         base_url: baseUrl,
         model,
+        ...budgets,
       };
       if (apiKey) body.api_key = apiKey;
 
@@ -540,7 +585,7 @@ export class AIConfigPanel {
       } else {
         const data = (await res.json()) as any;
         if (errorEl) {
-          errorEl.textContent = data.error || t('feedback.danger');
+          errorEl.textContent = data.code ? responseErrorMessage(data.code) : data.error || t('feedback.danger');
           errorEl.classList.remove('hidden');
         }
       }

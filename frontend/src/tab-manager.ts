@@ -37,10 +37,18 @@ export class TabManager {
   private tabBarEl: HTMLElement;
   private terminalAreaEl: HTMLElement;
   private tabCounter = 0;
-  private _isLoggedIn: boolean = false;
+  private githubId: number | null = null;
 
   /** 标签右键菜单的 document click 监听器（关闭菜单时统一移除，防止累积） */
   private tabCtxCloseHandler: ((e: MouseEvent) => void) | null = null;
+
+  /** 上次渲染的标签 id 集合与活跃 id：入场/激活动画只挂给"新出现"的标签，
+      避免 renderTabBar 全量重建导致状态刷新反复重放动画 */
+  private lastRenderedTabIds: Set<string> = new Set();
+  private lastRenderedActiveId: string | null = null;
+
+  /** 关闭动画进行期间抑制重排：动画结束后由 finish 回调统一补一次渲染 */
+  private renderSuppressed = false;
 
   /** 当所有标签都被关闭时触发，外部可以用它来回到连接页面 */
   private onAllTabsClosed?: () => void;
@@ -59,8 +67,12 @@ export class TabManager {
     this.terminalAreaEl = document.getElementById(terminalAreaId)!;
   }
 
-  setLoggedIn(loggedIn: boolean): void {
-    this._isLoggedIn = loggedIn;
+  setUser(githubId: number | null): void {
+    if (this.githubId !== githubId) {
+      this.githubId = githubId;
+      // A delayed shell_ready from an old account must not acquire the new identity.
+      if (this.tabs.size > 0) this.closeAllTabs();
+    }
     this.updateSelectionAction();
   }
 
@@ -148,8 +160,10 @@ export class TabManager {
         tab.sftpPanel.handleSSHReady();
 
         // 初始化 Agent 面板（仅登录用户）
-        if (this._isLoggedIn && !tab.agentPanel) {
-          tab.agentPanel = new AgentPanel(document.body, true, tab.hostInfo?.serverId);
+        if (this.githubId !== null && !tab.agentPanel) {
+          tab.agentPanel = new AgentPanel(
+            document.body, true, tab.hostInfo?.serverId, this.githubId
+          );
           tab.agentPanel.render();
           tab.agentPanel.setWebSocketSend((data: string) =>
             tab.terminal.sendWebSocketMessage(data)
@@ -266,6 +280,23 @@ export class TabManager {
     const tab = this.tabs.get(tabId);
     if (!tab) return;
 
+    // 退出动画：挂类并抑制重排，动画结束（或兜底超时）后统一补一次渲染。
+    // 状态清理照旧同步执行，动画只是标签栏视觉层的延迟移除。
+    const tabEl = this.tabBarEl.querySelector(`[data-tab-id="${tabId}"]`);
+    const reduceMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
+    if (tabEl && !reduceMotion) {
+      tabEl.classList.add('tab-item--exit');
+      this.renderSuppressed = true;
+      const finish = () => {
+        if (!this.renderSuppressed) return;
+        this.renderSuppressed = false;
+        this.renderTabBar();
+      };
+      tabEl.addEventListener('animationend', finish, { once: true });
+      // 兜底：motion=none 动画时长归零或动画被禁用时 animationend 可能不触发
+      setTimeout(finish, 260);
+    }
+
     // 清理资源
     if (tab.sftpPanel) {
       tab.sftpPanel.dispose();
@@ -338,6 +369,16 @@ export class TabManager {
     return this.tabs.size > 0;
   }
 
+  /** 收起所有标签页的侧边抽屉（SFTP 面板与 AI Agent 面板） */
+  closeAllDrawers(): void {
+    for (const tab of this.tabs.values()) {
+      tab.agentPanel?.rejectPendingConfirmation(false);
+      tab.agentPanel?.hide();
+      tab.sftpPanel?.hide();
+    }
+    document.body.classList.remove('agent-panel-open');
+  }
+
   private getTerminalTargetLabel(tab: TabInfo): string {
     if (!tab.hostInfo) return tab.label;
     const userPrefix = tab.hostInfo.username ? `${tab.hostInfo.username}@` : '';
@@ -397,13 +438,18 @@ export class TabManager {
   // ==================== 渲染标签栏 ====================
 
   renderTabBar(): void {
+    if (this.renderSuppressed) return;
     // 保留 new-tab-btn，清除其他标签按钮
     const newTabBtn = this.tabBarEl.querySelector('#new-tab-btn');
     this.tabBarEl.replaceChildren();
 
+    const renderedIds = new Set<string>();
     for (const tab of this.tabs.values()) {
+      renderedIds.add(tab.id);
       const tabEl = document.createElement('div');
-      tabEl.className = `tab-item${tab.id === this.activeTabId ? ' active' : ''}${tab.state === 'disconnected' ? ' disconnected' : ''}`;
+      const isNew = !this.lastRenderedTabIds.has(tab.id);
+      const isNewlyActive = tab.id === this.activeTabId && this.activeTabId !== this.lastRenderedActiveId;
+      tabEl.className = `tab-item${tab.id === this.activeTabId ? ' active' : ''}${tab.state === 'disconnected' ? ' disconnected' : ''}${isNew ? ' tab-item--enter' : ''}${isNewlyActive ? ' tab-item--activate' : ''}`;
       tabEl.dataset.tabId = tab.id;
 
       // 状态指示点
@@ -459,6 +505,9 @@ export class TabManager {
       btn.appendChild(this.createIcon('add', '16px'));
       this.tabBarEl.appendChild(btn);
     }
+
+    this.lastRenderedTabIds = renderedIds;
+    this.lastRenderedActiveId = this.activeTabId;
   }
 
   private tabDotClass(state: TabState): string {
@@ -497,7 +546,16 @@ export class TabManager {
       this.renameTab(tab.id, input.value);
     };
 
+    let isComposing = false;
+    input.addEventListener('compositionstart', () => {
+      isComposing = true;
+    });
+    input.addEventListener('compositionend', () => {
+      isComposing = false;
+    });
+
     input.addEventListener('keydown', (e) => {
+      if (e.isComposing || isComposing || e.keyCode === 229) return;
       if (e.key === 'Enter') {
         e.preventDefault();
         commit();
@@ -732,7 +790,7 @@ export class TabManager {
     const button = document.getElementById('ask-ai-selection-btn');
     if (!button) return;
     const visible = !!(
-      this._isLoggedIn &&
+      this.githubId !== null &&
       tab &&
       tab.id === this.activeTabId &&
       tab.state === 'connected' &&
