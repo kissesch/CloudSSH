@@ -9,6 +9,7 @@ import {
   buildResumeChallengeMessage,
   RESUME_CHALLENGE_MAX_CLOCK_SKEW_MS,
 } from '../share-resume-schema';
+import { isRestrictedTcpPort } from '../tcp-port-policy';
 import { checkHostResolved } from './dns-check';
 import { SSHSession } from './ssh-session';
 import { isValidTunnelHostname, TunnelWebSocketStream } from './tunnel-stream';
@@ -112,6 +113,14 @@ export class SSHSessionDO {
       url = new URL(request.url);
     } catch {
       return new Response('Invalid request', { status: 400 });
+    }
+    if (url.pathname === '/internal/mcp-context' && request.method === 'POST') {
+      const input = await request.json<{ userId: number; routeKey: string; serverId: number; enabled?: boolean; inspect?: boolean; lastLines?: number }>();
+      for (const session of this.sessions.values()) {
+        const result = session.mcpContext(input);
+        if (result) return Response.json(result);
+      }
+      return Response.json({ error: 'context_unavailable' }, { status: 404 });
     }
     if (url.pathname === '/internal/revoke-share' && request.method === 'POST') {
       const body = await request.json<{ shareId?: string }>();
@@ -289,6 +298,8 @@ export class SSHSessionDO {
       const config = msg as SSHConnectionConfig;
       // Strip userId from client-supplied config (anonymous flow — userId only set via trusted token flow)
       delete config.userId;
+      delete config.githubId;
+      delete config.adminSessionDigest;
       // Jump chains are resolved only from authenticated saved-server tokens.
       delete config.jumpHosts;
       delete config.knownHostIdentity;
@@ -423,6 +434,9 @@ export class SSHSessionDO {
       return resumeReject(404, 'Session expired or not found');
     }
 
+    if (!detached.session.allowsAdminAttachment(request.headers.get('x-ssh-admin-binding'))) {
+      return resumeReject(403, 'Session no longer belongs to this login');
+    }
     const policy = detached.session.getSessionPolicy();
     if (request.headers.get('x-ssh-share-resume-only') === 'true' && policy?.source !== 'share') {
       return resumeReject(401, 'Authentication required');
@@ -639,10 +653,6 @@ export class SSHSessionDO {
         throw new Error('Cloudflare 隧道连接不支持跳板机');
       }
 
-      const BLOCKED_PORTS = [
-        23, 80, 443, 25, 465, 587, 110, 143, 993, 995, 3306, 5432, 6379, 9200, 11211, 27017, 5060,
-      ];
-
       const debugMode = this.env.DEBUG_MODE === 'true';
 
       let transport: any;
@@ -754,7 +764,7 @@ export class SSHSessionDO {
           if (!Number.isInteger(node.port) || node.port < 1 || node.port > 65535) {
             throw new Error('端口必须是 1-65535 之间的整数');
           }
-          if (BLOCKED_PORTS.includes(node.port)) {
+          if (isRestrictedTcpPort(node.port)) {
             throw new Error(`端口 ${node.port} 存在安全风险，已被禁止连接`);
           }
         }
@@ -771,12 +781,6 @@ export class SSHSessionDO {
       const colo = this.websocketColos.get(ws) || 'UNKNOWN';
       this.websocketColos.delete(ws);
 
-      // Capability links never inherit the ordinary-session escape hatch: every
-      // hop must prove possession of its already trusted host key.
-      const strictVerify =
-        config.sessionPolicy?.source === 'share'
-          ? true
-          : this.env.STRICT_HOST_KEY_VERIFY !== 'false';
       const pendingSize = this.pendingTerminalSizes.get(ws);
       if (pendingSize) {
         config.cols = pendingSize.cols;
@@ -808,7 +812,6 @@ export class SSHSessionDO {
           ws,
           transport,
           { ...hop, sessionPolicy: undefined },
-          strictVerify,
           debugMode,
           undefined,
           this.env,
@@ -852,7 +855,6 @@ export class SSHSessionDO {
         ws,
         transport,
         finalConfig,
-        strictVerify,
         debugMode,
         sftpAttachUrl,
         this.env,
@@ -942,10 +944,10 @@ export class SSHSessionDO {
     if (size) this.pendingTerminalSizes.set(ws, size);
   }
 
-  private handleSFTPAttach(_request: Request, url: URL): Response {
+  private handleSFTPAttach(request: Request, url: URL): Response {
     const token = url.searchParams.get('token');
     const session = token ? this.sftpAttachTokens.get(token) : null;
-    if (!session) {
+    if (!session || !session.allowsAdminAttachment(request.headers.get('x-ssh-admin-binding'))) {
       return new Response('Invalid SFTP attach token', { status: 403 });
     }
 

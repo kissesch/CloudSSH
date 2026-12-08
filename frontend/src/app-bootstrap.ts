@@ -5,18 +5,26 @@ export interface AppConfig {
   githubAuthEnabled: boolean;
   githubAuthRequired: boolean;
   sshSharingEnabled?: boolean;
+  mobilePairingEnabled?: boolean;
+  rdpEnabled?: boolean;
+  rdpConnectorEnabled?: boolean;
+  rdpConnectorPreview?: boolean;
   authMode?: 'password' | 'cf_access' | 'github' | 'anonymous';
   cfAccessEmail?: string | null;
-  cfAccessTeamName?: string;
   passwordAuth?: { kdf: string; iterations: number; salt: string } | null;
   passwordHashInvalid?: boolean;
+  adminGitHubBindingEnabled?: boolean;
+  adminBoundPasswordEnabled?: boolean;
 }
+
+export type LoginMethod = 'password' | 'github' | 'cf_access';
 
 export interface InitialUser {
   id: number;
   github_id: number;
   username: string;
   avatar_url: string | null;
+  login_method?: LoginMethod;
 }
 
 export const APP_BOOTSTRAP_TIMEOUT_MS = 10_000;
@@ -34,14 +42,18 @@ function isAppConfig(value: unknown): value is AppConfig {
   );
 }
 
-function isInitialUser(value: unknown): value is InitialUser {
+export function isInitialUser(value: unknown): value is InitialUser {
   if (!value || typeof value !== 'object') return false;
   const user = value as InitialUser;
   return (
     Number.isInteger(user.id) &&
     Number.isInteger(user.github_id) &&
     typeof user.username === 'string' &&
-    (user.avatar_url === null || typeof user.avatar_url === 'string')
+    (user.avatar_url === null || typeof user.avatar_url === 'string') &&
+    (user.login_method === undefined ||
+      user.login_method === 'password' ||
+      user.login_method === 'github' ||
+      user.login_method === 'cf_access')
   );
 }
 

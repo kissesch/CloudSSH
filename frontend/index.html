@@ -74,6 +74,8 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     <meta name="color-scheme" content="dark light" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <title>CloudSSH</title>
+    <!-- Presentation only: never flash the homepage loader during an isolated desktop navigation. -->
+    <script>if (/^\/rdp\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(location.pathname)) document.documentElement.dataset.rdpEntry = '';</script>
     <!-- 字体已本地化：见 frontend/src/assets/fonts/fonts.css 的 @font-face，不再请求 Google Fonts。 -->
     <link rel="stylesheet" href="/src/style.css" />
     <script
@@ -224,17 +226,19 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
             <div id="user-info" class="flex items-center gap-3">
               <!-- 动态渲染：头像 + 用户名 -->
             </div>
+            <button type="button" data-mcp-open class="user-space-menu-action assistant-icon-button hidden" data-i18n-title="mcp.title" data-i18n-aria-label="mcp.title" aria-label="External AI assistant MCP settings" title="External AI assistant MCP settings">
+              <span data-assistant-icon="mcp" aria-hidden="true"></span>
+              <span class="user-space-action-label" data-i18n="mcp.title">External AI assistant MCP settings</span>
+            </button>
             <button
               id="ai-config-btn"
               class="user-space-menu-action hover:opacity-80 transition-opacity cursor-pointer p-1 flex items-center justify-center"
               data-i18n-title="agent.settings"
+              data-i18n-aria-label="agent.settings"
+              aria-label="AI Agent settings"
               title="AI Agent 设置"
             >
-              <span
-                class="material-symbols-outlined"
-                style="font-variation-settings: 'FILL' 0"
-                >psychology</span
-              >
+              <span class="assistant-entry-icon" data-assistant-icon="agent" aria-hidden="true"></span>
               <span class="user-space-action-label" data-i18n="agent.settings"
                 >AI Agent 设置</span
               >
@@ -255,6 +259,20 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
               <span class="user-space-action-label" data-i18n="mobileShortcuts.title"
                 >自定义快捷键</span
               >
+            </button>
+            <button type="button" id="mobile-devices-btn" hidden
+              class="user-space-menu-action hover:opacity-80 transition-opacity cursor-pointer p-1 flex items-center justify-center"
+              data-i18n-title="mobileDevices.title" data-i18n-aria-label="mobileDevices.title" title="Mobile devices" aria-label="Mobile devices">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+                <rect x="6.5" y="2.75" width="11" height="18.5" rx="2.25"/><path d="M10 5.75h4M10.5 18.25h3" stroke-linecap="round"/>
+              </svg>
+              <span class="user-space-action-label" data-i18n="mobileDevices.title">Mobile devices</span>
+            </button>
+            <button type="button" id="admin-github-binding-btn" hidden
+              class="user-space-menu-action hover:opacity-80 transition-opacity cursor-pointer p-1 flex items-center justify-center"
+              data-i18n-title="auth.adminBinding.title" data-i18n-aria-label="auth.adminBinding.title" title="Administrator GitHub account" aria-label="Administrator GitHub account">
+              <span class="material-symbols-outlined" aria-hidden="true">admin_panel_settings</span>
+              <span class="user-space-action-label" data-i18n="auth.adminBinding.title">Administrator GitHub account</span>
             </button>
             <button
               id="logout-btn"
@@ -310,7 +328,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
                   class="text-xs text-muted opacity-60 mt-1"
                   data-i18n="server.manage"
                 >
-                  管理你的 SSH 连接
+                  管理你的服务器连接
                 </p>
               </div>
               <div class="flex items-center gap-2">
@@ -330,6 +348,21 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
                     data-i18n="terminal.backToTerminal"
                     >返回终端</span
                   >
+                </button>
+                <button
+                  id="credentials-btn"
+                  type="button"
+                  class="cyber-button text-primary py-2 px-3 text-xs font-bold tracking-[0.1em] uppercase flex items-center gap-1.5"
+                  data-i18n-title="credentials.title"
+                  title="凭据库"
+                >
+                  <span
+                    class="material-symbols-outlined"
+                    style="font-size: 16px"
+                    aria-hidden="true"
+                    >vpn_key</span
+                  >
+                  <span data-i18n="credentials.title">凭据库</span>
                 </button>
                 <button
                   id="add-server-btn"
@@ -418,6 +451,10 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
                   </select>
                 </div>
               </div>
+            </div>
+            <div id="server-list-notice" class="hidden mb-3 text-sm text-muted">
+              <span id="server-list-status" role="status"></span>
+              <button type="button" id="server-list-retry" class="cyber-button text-primary" data-i18n="app.retry">重试</button>
             </div>
             <!-- 服务器卡片网格 -->
             <div
@@ -521,11 +558,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
           <div
             class="user-space-footer-source text-secondary-container opacity-60"
           >
-            © <span id="user-copyright-year"></span> CLOUD_SSH_TERMINAL<span
-              class="user-space-footer-url"
-            >
-              - https://github.com/newbietan/CloudSSH</span
-            >
+            © <span id="user-copyright-year">2026</span> CLOUDSSH
           </div>
           <div class="footer-meta">
             <div data-version-notice></div>
@@ -542,30 +575,18 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
       <!-- Server Modal (添加/编辑) -->
       <div
         id="server-modal"
-        class="responsive-modal hidden fixed inset-0 z-[100] flex items-center justify-center"
+        class="app-modal responsive-modal hidden fixed inset-0 z-[100] flex items-center justify-center"
         role="dialog"
         aria-modal="true"
         aria-labelledby="modal-title"
       >
         <div class="modal-overlay absolute inset-0" id="modal-backdrop"></div>
-        <div
-          class="responsive-modal-panel server-modal-panel cyber-box p-6 shadow-2xl relative z-10 w-full"
-        >
-          <div
-            class="theme-accent-line absolute top-0 left-0 w-full h-1 bg-gradient-to-r from-transparent via-[var(--accent-secondary)] to-transparent opacity-50"
-          ></div>
-          <div
-            class="server-modal-header flex items-center justify-between pb-4 border-b border-dim"
-          >
-            <span
-              id="modal-title"
-              class="text-xs font-bold tracking-[0.1em] text-[var(--accent-secondary)]"
-              data-i18n="server.add"
-              >添加服务器</span
-            >
+        <div class="app-modal__panel app-modal__inset responsive-modal-panel server-modal-panel z-10 w-full">
+          <header class="app-modal__header server-modal-header">
+            <h2 id="modal-title" class="app-modal__title" data-i18n="server.add">添加服务器</h2>
             <button
               id="modal-close-btn"
-              class="panel-close-btn"
+              class="app-modal__close"
               data-i18n-aria-label="common.close"
               aria-label="关闭"
             >
@@ -575,9 +596,14 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
                 >close</span
               >
             </button>
-          </div>
+          </header>
           <form id="server-form" class="server-modal-form">
+            <div id="server-kind-switch" class="server-kind-switch hidden" role="group" data-i18n-aria-label="rdp.serverKind" aria-label="服务器类型">
+              <button id="server-kind-linux" type="button" aria-pressed="true" aria-controls="server-ssh-fields">Linux</button>
+              <button id="server-kind-windows" type="button" aria-pressed="false" aria-controls="server-rdp-fields">Windows Server</button>
+            </div>
             <div class="server-modal-fields">
+            <fieldset id="server-ssh-fields" class="server-kind-fields">
             <div class="server-identity-fields">
             <div>
               <label
@@ -617,12 +643,6 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
                 placeholder="生产, 数据库, 亚太"
                 maxlength="249"
               />
-              <div
-                class="text-[10px] text-muted mt-1"
-                data-i18n="server.tagsHint"
-              >
-                使用逗号分隔，最多 10 个标签
-              </div>
             </div>
             </div>
             <div class="server-settings-columns">
@@ -739,12 +759,6 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
                   不使用跳板（直连）
                 </option>
               </select>
-              <div
-                class="text-[10px] text-muted mt-1"
-                data-i18n="server.jumpHostHint"
-              >
-                可选择已保存服务器；最多递归跳转 3 级
-              </div>
             </div>
             <div
               id="server-cf-access-section"
@@ -879,6 +893,45 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
                   />
                 </div>
               </div>
+              <div id="server-credential-source-section" class="mb-3">
+                <div class="server-credential-source-row">
+                  <select
+                    id="server-credential-source"
+                    class="terminal-input text-[12px] cursor-pointer"
+                    data-i18n-aria-label="credentials.sourceLabel"
+                    aria-label="凭据来源"
+                    style="
+                      border: 1px solid var(--border-strong);
+                      border-bottom: 1px solid var(--border-strong);
+                      padding: 5px 8px;
+                    "
+                  >
+                    <option value="" data-i18n="credentials.sourceInline">
+                      独立凭据（仅此服务器）
+                    </option>
+                  </select>
+                  <button
+                    type="button"
+                    id="server-credential-manage-btn"
+                    class="cyber-button text-primary px-2.5 py-1.5 text-[11px] font-bold flex items-center gap-1 shrink-0"
+                    data-i18n-title="credentials.manage"
+                    title="管理凭据库"
+                  >
+                    <span class="material-symbols-outlined" style="font-size: 14px" aria-hidden="true">vpn_key</span>
+                    <span data-i18n="credentials.manageShort">凭据库</span>
+                  </button>
+                </div>
+              </div>
+              <div id="server-credential-ref-card" class="server-credential-ref-card hidden">
+                <div class="flex items-center justify-between gap-2 min-w-0">
+                  <div class="flex items-center gap-1.5 min-w-0">
+                    <span class="material-symbols-outlined text-[var(--accent)] shrink-0" style="font-size: 15px" aria-hidden="true">link</span>
+                    <span id="server-credential-ref-name" class="text-xs font-bold text-primary truncate"></span>
+                  </div>
+                  <span id="server-credential-ref-meta" class="text-[10px] font-mono text-muted shrink-0"></span>
+                </div>
+                <p id="server-credential-ref-hint" class="text-[11px] text-muted mt-1" data-i18n="credentials.refActiveHint"></p>
+              </div>
               <div id="modal-password-section">
                 <div class="flex items-center">
                   <span
@@ -893,10 +946,9 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
                     type="password"
                     data-i18n-aria-label="common.password"
                     aria-label="密码"
-                    aria-describedby="server-password-hint"
                   />
                 </div>
-                <p id="server-password-hint" class="text-xs text-muted mt-2" data-i18n="auth.passwordHint"></p>
+                <p id="server-password-hint" class="hidden text-xs text-muted mt-2" data-i18n="server.passwordEditHint"></p>
                 <div id="server-empty-password-option" class="hidden mt-2">
                   <label class="flex items-center gap-2 text-xs text-muted cursor-pointer">
                     <input id="server-empty-password" type="checkbox" class="accent-[var(--accent)] w-4 h-4" />
@@ -908,7 +960,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
                 <textarea
                   id="server-private-key"
                   class="terminal-input text-[11px] w-full"
-                  rows="4"
+                  rows="3"
                   data-i18n-placeholder="auth.keyPlaceholder"
                   data-i18n-aria-label="common.privateKey"
                   aria-label="私钥"
@@ -919,6 +971,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
                     padding: 8px;
                   "
                 ></textarea>
+                <div id="server-key-picker" class="flex items-center gap-2 mt-2"></div>
               </div>
             </div>
             <div id="server-region-section">
@@ -949,6 +1002,8 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
             </div>
             </section>
             </div>
+            </fieldset>
+            <fieldset id="server-rdp-fields" class="server-kind-fields hidden" disabled></fieldset>
             </div>
             <div class="server-modal-actions">
               <button
@@ -1050,14 +1105,13 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
                 data-i18n-title="terminal.agent"
                 title="AI Agent 助手"
               >
-                <span
-                  class="material-symbols-outlined drawer-btn-icon"
-                  style="font-variation-settings: 'FILL' 0"
-                  >psychology</span
-                >
+                <span class="drawer-btn-icon" data-assistant-icon="agent" aria-hidden="true"></span>
                 <span class="drawer-btn-label" data-i18n="terminal.drawer.agent">Agent</span>
               </button>
             </div>
+            <button type="button" data-mcp-open class="desktop-terminal-action assistant-icon-button hidden" data-i18n-title="mcp.title" data-i18n-aria-label="mcp.title" aria-label="External AI assistant MCP settings" title="External AI assistant MCP settings">
+              <span data-assistant-icon="mcp" aria-hidden="true"></span>
+            </button>
             <button
               id="search-btn"
               class="desktop-terminal-action hover:opacity-80 transition-opacity cursor-pointer p-1 flex items-center justify-center"
@@ -1128,6 +1182,19 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
                 <option value="__custom__" data-i18n="theme.custom">Custom</option>
               </select>
             </label>
+            <div class="mobile-font-controls" role="group" data-i18n-aria-label="terminal.fontSize" aria-label="Terminal font size">
+              <span data-i18n="terminal.fontSize">Terminal font size</span>
+              <button id="mobile-font-smaller" type="button" data-i18n-aria-label="terminal.fontSmaller" aria-label="Smaller font">−</button>
+              <output id="mobile-font-value" aria-live="polite"></output>
+              <button id="mobile-font-larger" type="button" data-i18n-aria-label="terminal.fontLarger" aria-label="Larger font">+</button>
+              <button id="mobile-font-auto" type="button" aria-pressed="true" data-i18n="terminal.fontAuto">Auto</button>
+            </div>
+            <button id="mobile-select-text-btn" type="button">
+              <span class="material-symbols-outlined" aria-hidden="true">content_copy</span><span data-i18n="terminal.selectText">Select text</span>
+            </button>
+            <button id="mobile-tab-actions-btn" type="button">
+              <span class="material-symbols-outlined" aria-hidden="true">terminal</span><span data-i18n="terminal.tabActions">Current tab actions</span>
+            </button>
             <button id="mobile-search-btn" type="button">
               <span class="material-symbols-outlined" aria-hidden="true"
                 >search</span
@@ -1149,9 +1216,10 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
               ><span data-i18n="terminal.sftp">SFTP 文件管理器</span>
             </button>
             <button id="mobile-agent-btn" type="button" class="hidden">
-              <span class="material-symbols-outlined" aria-hidden="true"
-                >psychology</span
-              ><span data-i18n="terminal.agent">AI Agent 助手</span>
+              <span data-assistant-icon="agent" aria-hidden="true"></span><span data-i18n="terminal.agent">AI Agent 助手</span>
+            </button>
+            <button type="button" data-mcp-open class="hidden" data-i18n-title="mcp.title" data-i18n-aria-label="mcp.title" aria-label="External AI assistant MCP settings" title="External AI assistant MCP settings">
+              <span data-assistant-icon="mcp" aria-hidden="true"></span><span data-i18n="mcp.title">External AI assistant MCP settings</span>
             </button>
             <button id="mobile-export-btn" type="button">
               <span class="material-symbols-outlined" aria-hidden="true"
@@ -1240,6 +1308,11 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
           data-i18n-aria-label="terminal.mobileKeyboard"
           aria-label="终端快捷键"
         >
+          <div id="mobile-selection-actions" class="mobile-selection-actions hidden" role="group" data-i18n-aria-label="terminal.selectText" aria-label="Select text">
+            <button id="mobile-selection-copy-btn" type="button" data-i18n="terminal.copySelection" disabled>Copy selection</button>
+            <button id="mobile-selection-ai-btn" type="button" class="hidden" data-i18n="terminal.askAISelection">Ask AI assistant</button>
+            <button id="mobile-selection-cancel-btn" type="button" data-i18n="common.cancel">Cancel</button>
+          </div>
           <div class="mobile-terminal-toolbar-scroll">
             <button type="button" data-terminal-key="escape">Esc</button>
             <button type="button" data-terminal-key="tab">Tab</button>
@@ -1361,8 +1434,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
           class="terminal-footer px-6 py-0 flex justify-between items-center z-50 bg-elevated border-t border-outline-variant text-xs h-8 shrink-0"
         >
           <div class="text-secondary-container opacity-60">
-            © <span id="copyright-year"></span> CLOUD_SSH_TERMINAL -
-            https://github.com/newbietan/CloudSSH
+            © <span id="copyright-year">2026</span> CLOUDSSH
           </div>
           <div class="footer-meta">
             <div data-version-notice></div>

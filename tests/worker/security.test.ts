@@ -20,10 +20,12 @@ import type { Env } from '../../src/types';
 // 攻击路径。DO stub 与 global.fetch 用 vi.fn() mock。
 // =====================================================================
 
+import { withUnboundAdmin } from './fixtures/unbound-admin';
+
 // 动态 import worker default，避免在 mock 设置前触发模块顶层副作用
 async function loadWorker() {
   const mod = await import('../../src/worker/index');
-  return mod.default;
+  return withUnboundAdmin(mod.default);
 }
 
 // ---------- mock helpers ----------
@@ -158,7 +160,7 @@ describe('内部 SSH 头部只能由 Worker 权威注入', () => {
         `/api/ssh?share_ref=${shareRef}&share_ticket=${'t'.repeat(43)}`, { headers: {
           Upgrade: 'websocket', Origin: 'https://cloudssh.test', 'x-share-device-key': 'attacker-key',
         } }
-      ), makeEnv({ ENABLE_SSH_SHARING: 'true', sshSessionStub, sshShareStub }));
+      ), makeEnv({ sshSessionStub, sshShareStub }));
       expect(result.status).toBe(200);
       expect(forwarded!.headers.get('x-share-device-key')).toBe(devicePubKey);
     }
@@ -353,18 +355,20 @@ describe('安全 — GitHub 用户白名单', () => {
   });
 });
 
-describe('安全 — 强制 GitHub 登录模式', () => {
+describe('安全 — 强制登录模式', () => {
   it.each([
     [undefined, false],
     ['false', false],
     ['true', true],
     ['ture', true],
-  ])('REQUIRE_GITHUB_AUTH=%s 时 /api/config 返回 %s', async (value, expected) => {
+    [' FALSE ', false],
+    ['', false],
+  ])('REQUIRE_AUTH=%s 时 /api/config 返回 %s', async (value, expected) => {
     const worker = await loadWorker();
     const res = await worker.fetch(
       makeRequest('/api/config'),
       makeEnv({
-        REQUIRE_GITHUB_AUTH: value,
+        REQUIRE_AUTH: value,
       })
     );
     expect(
@@ -375,7 +379,7 @@ describe('安全 — 强制 GitHub 登录模式', () => {
   it('强制登录时拒绝匿名 SSH WebSocket', async () => {
     const worker = await loadWorker();
     const sshSessionStub = makeDOStub(() => new Response('forwarded'));
-    const env = makeEnv({ REQUIRE_GITHUB_AUTH: 'true', sshSessionStub });
+    const env = makeEnv({ REQUIRE_AUTH: 'true', sshSessionStub });
     const req = makeRequest('/api/ssh', {
       headers: { Upgrade: 'websocket', Origin: 'https://cloudssh.test' },
     });
@@ -398,7 +402,7 @@ describe('安全 — 强制 GitHub 登录模式', () => {
     );
     const sshSessionStub = makeDOStub(() => new Response('forwarded'));
     const env = makeEnv({
-      REQUIRE_GITHUB_AUTH: 'true',
+      REQUIRE_AUTH: 'true',
       GITHUB_ALLOWED_USER_IDS: '42',
       userDbStub,
       sshSessionStub,
@@ -460,7 +464,7 @@ describe('安全 — 越权防护（IDOR）', () => {
 
     const req = makeRequest('/api/servers', {
       method: 'POST',
-      cookies: { session: 'legit_session' },
+      cookies: { session: '1:legit_session' },
       body: { name: 'evil-server', user_id: 999, host: '1.2.3.4' },
     });
 
@@ -498,7 +502,7 @@ describe('安全 — 越权防护（IDOR）', () => {
 
     const req = makeRequest('/api/servers/42', {
       method: 'PUT',
-      cookies: { session: 'legit_session' },
+      cookies: { session: '1:legit_session' },
       body: { name: 'hijacked', user_id: 999 },
     });
 
@@ -693,7 +697,7 @@ describe('安全 — SSRF 接缝（AI base_url）', () => {
 
     const req = makeRequest('/api/ai/config', {
       method: 'PUT',
-      cookies: { session: 'legit_session' },
+      cookies: { session: '1:legit_session' },
       body: { base_url: 'http://192.168.1.1/v1', model: 'gpt-4' },
     });
 
@@ -1168,7 +1172,7 @@ describe('安全 — 一次性 token 与接缝鉴权', () => {
     const userDbStub = makeDOStub(() =>
       Response.json({ error: 'not authenticated' }, { status: 401 })
     );
-    const env = makeEnv({ REQUIRE_GITHUB_AUTH: 'true', userDbStub });
+    const env = makeEnv({ REQUIRE_AUTH: 'true', userDbStub });
     const req = makeRequest('/api/ssh?token=987:one-time-token', {
       headers: { Upgrade: 'websocket', Origin: 'https://cloudssh.test' },
     });
@@ -1203,7 +1207,7 @@ describe('安全 — 一次性 token 与接缝鉴权', () => {
     });
     const sshSessionStub = makeDOStub(() => new Response('forwarded'));
     const env = makeEnv({
-      REQUIRE_GITHUB_AUTH: 'true',
+      REQUIRE_AUTH: 'true',
       userDbStub,
       sshSessionStub,
     });
@@ -1256,25 +1260,20 @@ describe('安全 — 一次性 token 与接缝鉴权', () => {
 });
 
 describe('安全 — 一次性 SSH 分享边界', () => {
-  it('分享功能默认关闭，仅显式配置 true 时公开', async () => {
+  it('分享始终可用，但未登录者不能创建或管理分享', async () => {
     const worker = await loadWorker();
-    const disabled = await worker.fetch(makeRequest('/api/config'), makeEnv());
-    expect(((await disabled.json()) as { sshSharingEnabled?: boolean }).sshSharingEnabled).toBe(
-      false
-    );
-
-    const enabled = await worker.fetch(
-      makeRequest('/api/config'),
-      makeEnv({ ENABLE_SSH_SHARING: 'true' })
-    );
-    expect(((await enabled.json()) as { sshSharingEnabled?: boolean }).sshSharingEnabled).toBe(
-      true
-    );
+    const env = makeEnv();
+    const config = await worker.fetch(makeRequest('/api/config'), env);
+    expect(await config.json()).toMatchObject({ sshSharingEnabled: true });
+    for (const [path, method] of [['/api/servers/1/shares', 'POST'], ['/api/shares/1', 'DELETE']]) {
+      const response = await worker.fetch(makeRequest(path, { method }), env);
+      expect(response.status).toBe(401);
+    }
   });
 
   it('公开领取接口对非法 JSON 和非 URL-safe 凭证返回 400', async () => {
     const worker = await loadWorker();
-    const env = makeEnv({ ENABLE_SSH_SHARING: 'true' });
+    const env = makeEnv();
     const malformed = await worker.fetch(
       makeRequest('/api/share/claim', {
         method: 'POST',
@@ -1306,7 +1305,7 @@ describe('安全 — 一次性 SSH 分享边界', () => {
       });
     });
     const idFromName = vi.fn(() => 'share-do');
-    const env = makeEnv({ ENABLE_SSH_SHARING: 'true', sshShareStub: shareStub });
+    const env = makeEnv({ sshShareStub: shareStub });
     env.SSH_SHARE = { idFromName, get: () => shareStub } as any;
 
     const response = await worker.fetch(
@@ -1350,7 +1349,7 @@ describe('安全 — 一次性 SSH 分享边界', () => {
       initBody = await request.json<Record<string, unknown>>();
       return Response.json({ success: true });
     });
-    const env = makeEnv({ ENABLE_SSH_SHARING: 'true', userDbStub, sshShareStub: shareStub });
+    const env = makeEnv({ userDbStub, sshShareStub: shareStub });
 
     const response = await worker.fetch(
       makeRequest('/api/servers/7/shares', {
@@ -1423,8 +1422,7 @@ describe('安全 — 一次性 SSH 分享边界', () => {
       return new Response('forwarded');
     });
     const env = makeEnv({
-      ENABLE_SSH_SHARING: 'true',
-      REQUIRE_GITHUB_AUTH: 'true',
+      REQUIRE_AUTH: 'true',
       sshShareStub: shareStub,
       sshSessionStub: sessionStub,
     });
@@ -1453,14 +1451,17 @@ describe('安全 — 一次性 SSH 分享边界', () => {
     );
   });
 
-  it('分享功能关闭时拒绝领取和分享 WebSocket', async () => {
+  it('分享常开仍须经 ShareDO 核验凭证，拒绝时不启动 SSH 会话', async () => {
     const worker = await loadWorker();
+    const sshShareStub = makeDOStub(() => new Response(null, { status: 404 }));
+    const sshSessionStub = makeDOStub(() => new Response());
+    const env = makeEnv({ sshShareStub, sshSessionStub });
     const claim = await worker.fetch(
       makeRequest('/api/share/claim', {
         method: 'POST',
         body: { token: 'a'.repeat(43) },
       }),
-      makeEnv()
+      env
     );
     expect(claim.status).toBe(404);
 
@@ -1468,9 +1469,13 @@ describe('安全 — 一次性 SSH 分享边界', () => {
       makeRequest(`/api/ssh?share_ref=${'r'.repeat(43)}&share_ticket=${'t'.repeat(43)}`, {
         headers: { Upgrade: 'websocket', Origin: 'https://cloudssh.test' },
       }),
-      makeEnv()
+      env
     );
     expect(socket.status).toBe(404);
+    expect(sshShareStub.fetch.mock.calls.map(([req]) => new URL(req.url).pathname)).toEqual([
+      '/internal/claim', '/internal/connect/consume',
+    ]);
+    expect(sshSessionStub.fetch).not.toHaveBeenCalled();
   });
 });
 
@@ -1576,7 +1581,6 @@ describe('安全 — SSH 身份字段信任边界', () => {
       {} as WebSocket,
       {} as any,
       { host: 'ssh.example.com', port: 22, username: 'alice', password: 'secret' },
-      true,
       false,
       undefined,
       env,

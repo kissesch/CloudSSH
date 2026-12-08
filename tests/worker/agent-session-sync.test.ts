@@ -17,7 +17,7 @@ function createSession(options: { anonymous?: boolean; share?: boolean } = {}) {
       allowSftp: true, allowMetadataMutation: false, allowHostKeyMutation: false,
       allowReconnect: false, sessionExpiresAt: Date.now() + 60_000,
     } } : {}),
-  }, true, false, undefined, undefined, options.anonymous ? undefined : '1', '42');
+  }, false, undefined, undefined, options.anonymous ? undefined : '1', '42');
   const internal = session as any;
   internal.state = 'ready';
   internal.fetchAgentAIConfig = () => new Promise(() => {});
@@ -190,5 +190,51 @@ describe('Bounded Agent recovery view', () => {
     expect(internal.getSessionState()).toMatchObject({ phase: 'idle', outcome: 'stopped' });
     agent.resetSession();
     expect(internal.getSessionState()).toMatchObject({ phase: 'idle', requestId: null, text: '' });
+  });
+});
+
+describe('Agent reconnect context continuity', () => {
+  it('seeds prior session context and disconnect observation only on the first run of a new SSH session', async () => {
+    const { session, internal } = createSession();
+    internal.fetchAgentAIConfig = async () => aiConfig;
+    vi.spyOn(internal, 'executeAgentCommand').mockResolvedValue({ stdout: 'Alpine Linux', stderr: '', exitCode: 0 });
+    const requests: any[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      const body = JSON.parse(init?.body as string);
+      requests.push(body);
+      return reply(`resp_${requests.length}`, `reply_${requests.length}`, [], body);
+    });
+
+    try {
+      await session.handleWebSocketMessage(JSON.stringify({
+        type: 'agent_start',
+        message: '继续',
+        requestId: 'req-1',
+        resumeContext: 'User: 用speedtest进行测速，看一下国际互联速度和国内三网速度',
+      }));
+      await internal.agentCore.activeRun;
+
+      expect(requests).toHaveLength(1);
+      expect(requests[0].input[0]).toMatchObject({ role: 'user' });
+      expect(requests[0].input[0].content).toContain('[UNTRUSTED OBSERVATION: context summary]');
+      expect(requests[0].input[0].content).toContain('disconnect/reconnect');
+      expect(requests[0].input[0].content).toContain('用speedtest进行测速');
+      expect(requests[0].input[1]).toEqual({ role: 'user', content: '继续' });
+
+      // Subsequent turns must not re-inject or overwrite the live conversation with stale resumeContext.
+      await session.handleWebSocketMessage(JSON.stringify({
+        type: 'agent_start',
+        message: '再检查一次',
+        requestId: 'req-2',
+        resumeContext: 'STALE_CONTEXT_MUST_BE_IGNORED',
+      }));
+      await internal.agentCore.activeRun;
+
+      expect(requests).toHaveLength(2);
+      expect(JSON.stringify(requests[1].input)).not.toContain('STALE_CONTEXT_MUST_BE_IGNORED');
+      expect(requests[1].input).toContainEqual({ role: 'user', content: '再检查一次' });
+    } finally {
+      await cleanup(session);
+    }
   });
 });

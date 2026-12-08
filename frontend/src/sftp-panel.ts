@@ -1,3 +1,4 @@
+import { buildArchiveFilename, SFTP_ARCHIVE_POLICY } from '../../src/sftp-download-policy';
 import { getSFTPUploadPolicy } from '../../src/sftp-upload-policy';
 import {
   type ActiveEditorSession,
@@ -6,6 +7,7 @@ import {
   shouldFallbackToDownload,
 } from './sftp-editor-session';
 import { onLocaleChange, t, translateDocument } from './i18n';
+import { captureSFTPDrop, type DropSource, planSFTPDrop, SFTPDropError } from './sftp-dropped-upload';
 import {
   escapeHtml,
   formatSize,
@@ -46,6 +48,22 @@ export type GetSFTPWebSocketUrlFn = () => string | null;
 export const UPLOAD_CHUNK_SIZE = 32 * 1024; // 32KB — 对齐 OpenSSH (DEFAULT_COPY_BUFLEN=32768) 与 FileZilla 工业标准
 const DOWNLOAD_URL_REVOKE_DELAY_MS = 1000;
 const SFTP_HEARTBEAT_INTERVAL_MS = 30000;
+const DROP_STEP_TIMEOUT_MS = 45_000;
+
+type DropStepResult = 'ok' | 'conflict' | 'failed' | 'timeout' | 'aborted';
+type DropBatch = {
+  controller: AbortController;
+  target: string;
+  navigation: number;
+  running: boolean;
+  inFile: boolean;
+};
+type DropStep = {
+  id: string;
+  operation: 'mkdir' | 'upload';
+  path?: string;
+  finish: (result: DropStepResult) => void;
+};
 
 export { shouldFallbackToDownload, type EditReadErrorCode };
 
@@ -59,6 +77,11 @@ export function formatSFTPErrorMessage(message: string): string {
 export class SFTPPanel {
   private container: HTMLElement;
   private currentPath: string = '/';
+  private navigationGeneration = 0;
+  private listReady = false;
+  private pendingLists = 0;
+  private droppedUpload: DropBatch | null = null;
+  private dropStep: DropStep | null = null;
   private entries: SFTPFileEntry[] = [];
   private renderedEntries: SFTPFileEntry[] = [];
   private sortOptions: SFTPSortOptions = { field: 'name', direction: 'asc' };
@@ -66,19 +89,24 @@ export class SFTPPanel {
   private entryRows = new Map<string, HTMLElement>();
   private highlightedNames = new Set<string>();
   private selectionAnchorIndex: number | null = null;
+  private multiSelect = false;
+  private leaveConfirmationPending = false;
+  private readonly mobileLayout = window.matchMedia('(max-width: 767px), (max-width: 1180px) and (pointer: coarse)');
+  private readonly layoutChanged = () => { if (!this.mobileLayout.matches) this.setMultiSelect(false); };
   private pendingDeleteCount = 0;
   private getWebSocketUrl: GetSFTPWebSocketUrlFn;
   private ws: WebSocket | null = null;
   private connectingPromise: Promise<void> | null = null;
   private sftpWsRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingSends: (string | ArrayBuffer | Uint8Array)[] = [];
-  private closedByPanel: WeakSet<WebSocket> = new WeakSet();
   private heartbeatInterval: ReturnType<typeof setInterval> | null = null;
   private visible: boolean = false;
   private initializing: boolean = false;
   private sftpReady: boolean = false;
   private downloadChunks: Uint8Array[] = [];
   private downloadFilename: string = '';
+  private downloadIsArchive: boolean = false;
+  private downloadResolveGeneration: number = 0;
   private uploadCancelRequested: boolean = false;
   private uploadCancelConfirmed: boolean = false;
   private uploadCancelWaiter: Deferred<void> | null = null;
@@ -110,15 +138,18 @@ export class SFTPPanel {
   private readonly keydownHandler = (e: KeyboardEvent): void => {
     if (!this.visible || document.querySelector('dialog[open]')) return;
     const target = e.target as HTMLElement | null;
-    const isEditable = target?.matches('input, textarea, select, [contenteditable="true"]');
+    const isEditable = target?.matches('input:not([type="checkbox"]), textarea, select, [contenteditable="true"]');
     if ((e.ctrlKey || e.metaKey) && e.key.toLocaleLowerCase() === 'a' && !isEditable) {
       e.preventDefault();
       this.selectAllEntries();
     } else if (e.key === 'Escape' && this.selectedEntries.size > 0) {
       e.preventDefault();
       this.clearSelection();
+    } else if (e.key === 'Escape' && this.multiSelect) {
+      e.preventDefault();
+      this.setMultiSelect(false);
     } else if (e.key === 'Escape') {
-      this.hide();
+      this.requestHide();
     }
   };
 
@@ -128,7 +159,7 @@ export class SFTPPanel {
     document.body.appendChild(this.container);
     attachDrawerSwipeToClose(this.container, {
       headerSelector: '.sftp-panel-header',
-      onClose: () => this.hide(),
+      onClose: () => this.requestHide(),
     });
 
     this.editorCoordinator = new SFTPEditorCoordinator({
@@ -151,6 +182,7 @@ export class SFTPPanel {
     });
     this.bindEntryEvents();
     this.bindKeyboard();
+    this.mobileLayout.addEventListener('change', this.layoutChanged);
   }
 
   private createPanel(): HTMLElement {
@@ -160,7 +192,6 @@ export class SFTPPanel {
       'fixed top-0 right-0 h-full z-[90] flex transition-transform duration-300 ease-in-out';
     panel.style.transform = 'translateX(100%)';
 
-    // pi-lens-ignore: no-inner-html, ts-xss-dom-sink
     panel.innerHTML = `
       <div class="flex flex-col w-full h-full bg-surface border-l border-outline-variant text-on-surface">
         <!-- Header -->
@@ -195,35 +226,41 @@ export class SFTPPanel {
         </div>
 
         <!-- Actions Bar -->
-        <div class="sftp-panel-actions flex items-center gap-1 px-3 py-1.5 border-b border-outline-variant bg-surface shrink-0 overflow-x-auto no-scrollbar">
-          <button id="sftp-upload-btn" class="flex items-center gap-1 px-2 py-1 text-[11px] font-bold tracking-wider hover:bg-surface-variant rounded transition-colors cursor-pointer text-primary-container" data-i18n-title="sftp.upload" title="上传文件">
-            <span class="material-symbols-outlined" style="font-size: 14px;">upload_file</span>
-            <span data-i18n="sftp.uploadAction">上传文件</span>
-          </button>
-          <button id="sftp-new-file-btn" class="flex items-center gap-1 px-2 py-1 text-[11px] font-bold tracking-wider hover:bg-surface-variant rounded transition-colors cursor-pointer text-primary-container" data-i18n-title="sftp.newFile" title="新建文件">
-            <span class="material-symbols-outlined" style="font-size: 14px;">note_add</span>
-            <span data-i18n="sftp.newFileAction">新建文件</span>
-          </button>
-          <button id="sftp-mkdir-btn" class="flex items-center gap-1 px-2 py-1 text-[11px] font-bold tracking-wider hover:bg-surface-variant rounded transition-colors cursor-pointer text-secondary-container" data-i18n-title="sftp.newFolder" title="新建文件夹">
-            <span class="material-symbols-outlined" style="font-size: 14px;">create_new_folder</span>
-            <span data-i18n="sftp.mkdirAction">新建文件夹</span>
-          </button>
-          <button id="sftp-download-btn" class="flex items-center gap-1 px-2 py-1 text-[11px] font-bold tracking-wider hover:bg-surface-variant rounded transition-colors cursor-pointer text-on-surface-variant disabled:opacity-30" data-i18n-title="sftp.download" title="下载" disabled>
-            <span class="material-symbols-outlined" style="font-size: 14px;">download</span>
-            <span data-i18n="sftp.downloadAction">下载</span>
-          </button>
-          <button id="sftp-edit-btn" class="flex items-center gap-1 px-2 py-1 text-[11px] font-bold tracking-wider hover:bg-surface-variant rounded transition-colors cursor-pointer text-on-surface-variant disabled:opacity-30" data-i18n-title="sftp.edit" title="在线编辑" disabled>
-            <span class="material-symbols-outlined" style="font-size: 14px;">edit_note</span>
-            <span data-i18n="sftp.editAction">编辑</span>
-          </button>
-          <button id="sftp-delete-btn" class="flex items-center gap-1 px-2 py-1 text-[11px] font-bold tracking-wider hover:bg-error-container rounded transition-colors cursor-pointer text-error disabled:opacity-30" data-i18n-title="common.delete" title="删除" disabled>
-            <span class="material-symbols-outlined" style="font-size: 14px;">delete</span>
-            <span data-i18n="sftp.deleteAction">删除</span>
-          </button>
-          <button id="sftp-rename-btn" class="flex items-center gap-1 px-2 py-1 text-[11px] font-bold tracking-wider hover:bg-surface-variant rounded transition-colors cursor-pointer text-on-surface-variant disabled:opacity-30" data-i18n-title="sftp.rename" title="重命名" disabled>
-            <span class="material-symbols-outlined" style="font-size: 14px;">drive_file_rename_outline</span>
-            <span data-i18n="sftp.renameAction">重命名</span>
-          </button>
+        <div class="sftp-panel-actions flex items-center gap-1 px-3 py-1 border-b border-outline-variant bg-surface shrink-0 overflow-hidden">
+          <div class="sftp-touch-actions mobile-only">
+            <button id="sftp-open-btn" type="button" disabled data-i18n="sftp.contextOpen">Open</button>
+            <button id="sftp-multi-btn" type="button" aria-pressed="false" data-i18n="sftp.multiSelect">Select</button>
+          </div>
+          <div class="sftp-actions-scroll flex min-w-0 flex-1 items-center gap-1 overflow-x-auto no-scrollbar p-0.5">
+            <button id="sftp-upload-btn" class="flex items-center gap-1 px-2 py-1 text-[11px] font-bold tracking-wider hover:bg-surface-variant rounded transition-colors cursor-pointer text-primary-container" data-i18n-title="sftp.upload" title="上传文件">
+              <span class="material-symbols-outlined" style="font-size: 14px;">upload_file</span>
+              <span data-i18n="sftp.uploadAction">上传文件</span>
+            </button>
+            <button id="sftp-new-file-btn" class="flex items-center gap-1 px-2 py-1 text-[11px] font-bold tracking-wider hover:bg-surface-variant rounded transition-colors cursor-pointer text-primary-container" data-i18n-title="sftp.newFile" title="新建文件">
+              <span class="material-symbols-outlined" style="font-size: 14px;">note_add</span>
+              <span data-i18n="sftp.newFileAction">新建文件</span>
+            </button>
+            <button id="sftp-mkdir-btn" class="flex items-center gap-1 px-2 py-1 text-[11px] font-bold tracking-wider hover:bg-surface-variant rounded transition-colors cursor-pointer text-secondary-container" data-i18n-title="sftp.newFolder" title="新建文件夹">
+              <span class="material-symbols-outlined" style="font-size: 14px;">create_new_folder</span>
+              <span data-i18n="sftp.mkdirAction">新建文件夹</span>
+            </button>
+            <button id="sftp-download-btn" class="flex items-center gap-1 px-2 py-1 text-[11px] font-bold tracking-wider hover:bg-surface-variant rounded transition-colors cursor-pointer text-on-surface-variant disabled:opacity-30" data-i18n-title="sftp.download" title="下载" disabled>
+              <span class="material-symbols-outlined" style="font-size: 14px;">download</span>
+              <span data-i18n="sftp.downloadAction">下载</span>
+            </button>
+            <button id="sftp-edit-btn" class="flex items-center gap-1 px-2 py-1 text-[11px] font-bold tracking-wider hover:bg-surface-variant rounded transition-colors cursor-pointer text-on-surface-variant disabled:opacity-30" data-i18n-title="sftp.edit" title="在线编辑" disabled>
+              <span class="material-symbols-outlined" style="font-size: 14px;">edit_note</span>
+              <span data-i18n="sftp.editAction">编辑</span>
+            </button>
+            <button id="sftp-delete-btn" class="flex items-center gap-1 px-2 py-1 text-[11px] font-bold tracking-wider hover:bg-error-container rounded transition-colors cursor-pointer text-error disabled:opacity-30" data-i18n-title="common.delete" title="删除" disabled>
+              <span class="material-symbols-outlined" style="font-size: 14px;">delete</span>
+              <span data-i18n="sftp.deleteAction">删除</span>
+            </button>
+            <button id="sftp-rename-btn" class="flex items-center gap-1 px-2 py-1 text-[11px] font-bold tracking-wider hover:bg-surface-variant rounded transition-colors cursor-pointer text-on-surface-variant disabled:opacity-30" data-i18n-title="sftp.rename" title="重命名" disabled>
+              <span class="material-symbols-outlined" style="font-size: 14px;">drive_file_rename_outline</span>
+              <span data-i18n="sftp.renameAction">重命名</span>
+            </button>
+          </div>
           <input type="file" id="sftp-file-input" class="hidden" multiple />
         </div>
 
@@ -308,6 +345,10 @@ export class SFTPPanel {
             <span data-i18n="sftp.truncated">该目录文件过多，为保证性能，仅显示前 2000 项。</span>
           </div>
           <!-- Entries will be rendered here -->
+          <div id="sftp-selection-tools" class="sftp-selection-tools hidden">
+            <button id="sftp-select-all-btn" type="button" data-i18n="sftp.selectAll">Select all</button>
+            <button id="sftp-clear-selection-btn" type="button" data-i18n="sftp.clearSelection">Clear selection</button>
+          </div>
           <div id="sftp-entries" role="listbox" aria-multiselectable="true"></div>
         </div>
 
@@ -338,15 +379,23 @@ export class SFTPPanel {
         ? index
         : null;
     };
+    // Native text selection starts on mousedown, before the delegated click selects the rows.
+    entriesContainer.addEventListener('mousedown', (event) => {
+      if (event.button !== 0 || !event.shiftKey || entryIndex(event) === null) return;
+      const target = event.target;
+      if (target instanceof Element && target.closest('input, button, [contenteditable]')) return;
+      event.preventDefault();
+    });
     entriesContainer.addEventListener('click', (event) => {
       const index = entryIndex(event);
       if (index === null) return;
       this.selectEntry(index, {
-        additive: event.ctrlKey || event.metaKey,
+        additive: this.multiSelect || event.ctrlKey || event.metaKey,
         range: event.shiftKey,
       });
     });
     entriesContainer.addEventListener('dblclick', (event) => {
+      if (this.multiSelect) return;
       const index = entryIndex(event);
       if (index !== null) void this.openEntry(this.renderedEntries[index]);
     });
@@ -354,6 +403,7 @@ export class SFTPPanel {
       const index = entryIndex(event);
       if (index === null) return;
       event.preventDefault();
+      if (this.multiSelect) return;
       const entry = this.renderedEntries[index];
       if (!this.selectedEntries.has(entry.name)) {
         this.selectEntry(index, { additive: false, range: false });
@@ -384,7 +434,14 @@ export class SFTPPanel {
     const pathInput = this.container.querySelector('#sftp-path-input') as HTMLInputElement;
     const pathBar = this.container.querySelector('#sftp-path-bar');
 
-    closeBtn.addEventListener('click', () => this.hide());
+    closeBtn.addEventListener('click', () => this.requestHide());
+    this.container.querySelector('#sftp-multi-btn')?.addEventListener('click', () => this.setMultiSelect(!this.multiSelect));
+    this.container.querySelector('#sftp-select-all-btn')?.addEventListener('click', () => this.selectAllEntries());
+    this.container.querySelector('#sftp-clear-selection-btn')?.addEventListener('click', () => this.clearSelection());
+    this.container.querySelector('#sftp-open-btn')?.addEventListener('click', () => {
+      const selected = [...this.selectedEntries.values()];
+      if (selected.length === 1) void this.openEntry(selected[0]);
+    });
     backBtn.addEventListener('click', () => this.goBack());
     homeBtn.addEventListener('click', () => this.navigate('~'));
     refreshBtn.addEventListener('click', () => this.refresh());
@@ -450,10 +507,7 @@ export class SFTPPanel {
       de.preventDefault();
       de.stopPropagation();
       fileList.classList.remove('bg-surface-variant');
-      const files = de.dataTransfer?.files;
-      if (files && files.length > 0) {
-        this.queueUploadFiles(Array.from(files));
-      }
+      if (de.dataTransfer) this.queueDroppedUpload(de.dataTransfer);
     });
   }
 
@@ -469,7 +523,39 @@ export class SFTPPanel {
     }
   }
 
+  hasPendingTransfer(): boolean {
+    return this.uploadActive || this.downloadActive || this.uploadQueuePending > 0 || this.downloadQueuePending > 0;
+  }
+
+  /** User intent only. hide/dispose and connection teardown remain synchronous and unconditional. */
+  runAfterTransferConfirmation(action: () => void, isCurrent: () => boolean = () => true, cancelled: () => void = () => {}): void {
+    if (this.leaveConfirmationPending) { cancelled(); return; }
+    if (!this.hasPendingTransfer()) { if (isCurrent()) action(); else cancelled(); return; }
+    this.leaveConfirmationPending = true;
+    const uploadGeneration = this.uploadQueueGeneration;
+    const downloadGeneration = this.downloadQueueGeneration;
+    void confirmAction({
+      title: t('sftp.leaveTransferTitle'),
+      message: t('sftp.leaveTransferMessage'),
+      confirmText: t('sftp.leaveTransferConfirm'),
+      cancelText: t('common.cancel'),
+      variant: 'warning',
+    }).then(approved => {
+      this.leaveConfirmationPending = false;
+      if (approved && this.container.isConnected && isCurrent() &&
+          uploadGeneration === this.uploadQueueGeneration && downloadGeneration === this.downloadQueueGeneration) action();
+      else cancelled();
+    });
+  }
+
+  requestHide(): void {
+    // A swipe has already translated the panel. Restore it while the user decides.
+    if (this.hasPendingTransfer()) this.container.style.transform = 'translateX(0)';
+    this.runAfterTransferConfirmation(() => this.hide());
+  }
+
   hide(): void {
+    this.setMultiSelect(false);
     this.closeActiveEditor();
     this.resetEditState();
     this.resetUploadQueue();
@@ -484,7 +570,7 @@ export class SFTPPanel {
 
   toggle(): void {
     if (this.visible) {
-      this.hide();
+      this.requestHide();
     } else {
       this.show();
     }
@@ -570,6 +656,7 @@ export class SFTPPanel {
       };
 
       ws.onmessage = (event) => {
+        if (this.ws !== ws) return;
         if (typeof event.data === 'string') {
           try {
             this.handleMessage(JSON.parse(event.data));
@@ -585,6 +672,8 @@ export class SFTPPanel {
       };
 
       ws.onerror = () => {
+        if (this.ws !== ws) return;
+        this.clearDropOnDisconnect();
         this.linkResolver.cancel();
         const message = t('sftp.websocketError');
         this.stopHeartbeat();
@@ -599,22 +688,20 @@ export class SFTPPanel {
       };
 
       ws.onclose = () => {
+        if (this.ws !== ws) return;
         this.stopHeartbeat();
-        if (this.ws === ws) {
-          this.ws = null;
-        }
+        this.ws = null;
         this.connectingPromise = null;
 
-        if (!this.closedByPanel.has(ws)) {
-          this.linkResolver.cancel();
-          const message = t('sftp.connectionClosed');
-          this.initializing = false;
-          this.sftpReady = false;
-          this.pendingSends = [];
-          this.rejectUploadWaiter(message);
-          this.rejectDownloadWaiter(message);
-          if (this.visible) this.showError(message);
-        }
+        this.clearDropOnDisconnect();
+        this.linkResolver.cancel();
+        const message = t('sftp.connectionClosed');
+        this.initializing = false;
+        this.sftpReady = false;
+        this.pendingSends = [];
+        this.rejectUploadWaiter(message);
+        this.rejectDownloadWaiter(message);
+        if (this.visible) this.showError(message);
       };
     });
 
@@ -665,7 +752,6 @@ export class SFTPPanel {
     this.sftpReady = false;
 
     if (ws && ws.readyState !== WebSocket.CLOSED && ws.readyState !== WebSocket.CLOSING) {
-      this.closedByPanel.add(ws);
       try {
         ws.close(code, reason);
       } catch {
@@ -676,11 +762,13 @@ export class SFTPPanel {
 
   // Handle messages from the backend
   handleMessage(msg: any): void {
-    if (this.linkResolver.handleMessage(msg)) return;
+    if (this.handleDropReply(msg) || this.linkResolver.handleMessage(msg)) return;
     switch (msg.type) {
       case 'sftp_ready':
         this.initializing = false;
         this.sftpReady = true;
+        this.listReady = false;
+        this.pendingLists = 0;
         this.isTunnel = msg.isTunnel === true;
         this.navigate('~');
         break;
@@ -692,8 +780,11 @@ export class SFTPPanel {
         break;
       case 'pong':
         break;
+      case 'sftp_download_scan':
+        this.onDownloadScan(msg.filename, msg.files, msg.dirs, msg.bytes);
+        break;
       case 'sftp_download_start':
-        this.onDownloadStart(msg.filename);
+        this.onDownloadStart(msg.filename, msg.isArchive === true);
         break;
       case 'sftp_edit_start':
         this.editorCoordinator.onEditStart(
@@ -710,10 +801,19 @@ export class SFTPPanel {
         );
         break;
       case 'sftp_download_progress':
-        this.onDownloadProgress(msg.loaded, msg.total);
+        this.onDownloadProgress(
+          msg.loaded,
+          msg.total,
+          msg.isArchive === true,
+          msg.completedFiles,
+          msg.totalFiles
+        );
         break;
       case 'sftp_download_done':
-        this.onDownloadDone(msg.filename);
+        this.onDownloadDone(msg.filename, {
+          isArchive: msg.isArchive === true,
+          skippedCount: typeof msg.skippedCount === 'number' ? msg.skippedCount : 0,
+        });
         break;
       case 'sftp_download_cancelled':
         this.onDownloadCancelled();
@@ -752,6 +852,7 @@ export class SFTPPanel {
         this.onDeleteResult(msg.path);
         break;
       case 'sftp_closed': {
+        this.clearDropOnDisconnect();
         this.linkResolver.cancel();
         const message = t('sftp.connectionClosed');
         this.initializing = false;
@@ -785,6 +886,10 @@ export class SFTPPanel {
     if (operation === 'stat') {
       this.editorCoordinator.onStatError();
     }
+    if (operation === 'list') {
+      this.pendingLists = Math.max(0, this.pendingLists - 1);
+      this.listReady = false;
+    }
 
     if (operation === 'init' || !this.sftpReady) {
       this.initializing = false;
@@ -795,6 +900,7 @@ export class SFTPPanel {
 
     if (operation === 'upload') {
       this.rejectUploadWaiter(msg.message);
+      if (this.droppedUpload?.inFile) return;
     }
 
     if (operation === 'download') {
@@ -821,16 +927,22 @@ export class SFTPPanel {
     if (this.editorCoordinator.handleBinaryData(data)) {
       return;
     }
-    if (this.downloadFilename) {
+    if (this.downloadFilename && !this.downloadCancelRequested) {
       this.downloadChunks.push(data);
     }
   }
 
   // Navigation
-  private navigate(path: string): void {
+  private navigate(path: string, refresh = false): void {
+    if (!refresh) {
+      this.navigationGeneration++;
+      this.listReady = false;
+    }
+    this.setMultiSelect(false);
     this.linkResolver.cancel();
     this.showLoading();
     this.clearSelection();
+    this.pendingLists++;
     this.sendJSON({ type: 'sftp_list', path });
   }
 
@@ -843,7 +955,7 @@ export class SFTPPanel {
       return;
     }
 
-    this.navigate(this.currentPath);
+    this.navigate(this.currentPath, true);
   }
 
   private goBack(): void {
@@ -857,6 +969,8 @@ export class SFTPPanel {
   private onListResult(path: string, entries: SFTPFileEntry[], isTruncated?: boolean): void {
     this.linkResolver.cancel();
     this.currentPath = path;
+    this.pendingLists = Math.max(0, this.pendingLists - 1);
+    this.listReady = this.pendingLists === 0;
     this.entries = entries;
 
     const pathInput = this.container.querySelector('#sftp-path-input') as HTMLInputElement;
@@ -904,7 +1018,6 @@ export class SFTPPanel {
     // 行级交错入场仅限中小目录；接近 2000 条上限的大目录批量动画会拖累渲染
     const animateRows = sorted.length <= 150;
 
-    // pi-lens-ignore: no-inner-html, ts-xss-dom-sink
     entriesContainer.innerHTML = sorted
       .map(
         (entry, idx) => `
@@ -912,6 +1025,7 @@ export class SFTPPanel {
            data-idx="${idx}" data-name="${this.escapeHtml(entry.name)}" data-type="${entry.type}"
            ${animateRows ? `style="--stagger-index: ${Math.min(idx, 24)}"` : ''}
            role="option" aria-selected="${this.selectedEntries.has(entry.name)}" tabindex="-1">
+        <input class="sftp-entry-checkbox" type="checkbox" aria-label="${this.escapeHtml(entry.name)}" ${this.selectedEntries.has(entry.name) ? 'checked' : ''} />
         <span class="material-symbols-outlined shrink-0 ${entry.isDir ? 'text-primary-container' : entry.isLink ? 'text-secondary-container' : 'text-on-surface-variant'}"
               style="font-size: 16px; font-variation-settings: 'FILL' ${entry.isDir ? '1' : '0'};">
           ${entry.isDir ? 'folder' : entry.isLink ? 'link' : this.getFileIcon(entry.name)}
@@ -957,6 +1071,13 @@ export class SFTPPanel {
     this.updateActionButtons();
   }
 
+  private setMultiSelect(enabled: boolean): void {
+    this.multiSelect = enabled;
+    this.container.classList.toggle('sftp-multi-select', enabled);
+    this.container.querySelector('#sftp-multi-btn')?.setAttribute('aria-pressed', String(enabled));
+    this.container.querySelector('#sftp-selection-tools')?.classList.toggle('hidden', !enabled);
+  }
+
   private clearSelection(): void {
     this.selectedEntries.clear();
     this.selectionAnchorIndex = null;
@@ -979,12 +1100,16 @@ export class SFTPPanel {
       const row = this.entryRows.get(name);
       row?.classList.remove('bg-surface-variant');
       row?.setAttribute('aria-selected', 'false');
+      const checkbox = row?.querySelector<HTMLInputElement>('.sftp-entry-checkbox');
+      if (checkbox) checkbox.checked = false;
     }
     for (const name of selectedNames) {
       if (this.highlightedNames.has(name)) continue;
       const row = this.entryRows.get(name);
       row?.classList.add('bg-surface-variant');
       row?.setAttribute('aria-selected', 'true');
+      const checkbox = row?.querySelector<HTMLInputElement>('.sftp-entry-checkbox');
+      if (checkbox) checkbox.checked = true;
     }
     this.highlightedNames = selectedNames;
   }
@@ -997,10 +1122,12 @@ export class SFTPPanel {
 
     const selected = [...this.selectedEntries.values()];
     const hasSelection = selected.length > 0;
-    downloadBtn.disabled = !selected.some((entry) => !entry.isDir);
+    downloadBtn.disabled = !hasSelection;
     editBtn.disabled = !(selected.length === 1 && !selected[0].isDir);
     deleteBtn.disabled = !hasSelection;
     renameBtn.disabled = selected.length !== 1;
+    const openBtn = this.container.querySelector<HTMLButtonElement>('#sftp-open-btn');
+    if (openBtn) openBtn.disabled = selected.length !== 1;
     this.setIdleStatus(
       hasSelection ? t('sftp.selectedCount', { count: selected.length }) : this.getItemsStatus()
     );
@@ -1037,7 +1164,7 @@ export class SFTPPanel {
         });
       }
     }
-    if (selected.some((selectedEntry) => !selectedEntry.isDir)) {
+    if (selected.length > 0) {
       items.push({
         label: t('sftp.contextDownload'),
         icon: 'download',
@@ -1062,7 +1189,6 @@ export class SFTPPanel {
       className: 'text-error',
     });
 
-    // pi-lens-ignore: no-inner-html, ts-xss-dom-sink
     menu.innerHTML = items
       .map(
         (item) => `
@@ -1109,6 +1235,165 @@ export class SFTPPanel {
     if (menu) menu.remove();
   }
 
+  private queueDroppedUpload(data: DataTransfer): void {
+    if (!this.visible || (!data.files.length && !Array.from(data.types).includes('Files'))) return;
+    if (!this.sftpReady || !this.listReady || this.pendingLists > 0) {
+      notify(t('sftp.dropLocationPending'), { variant: 'warning' });
+      return;
+    }
+    if (this.droppedUpload) {
+      notify(t('sftp.dropBusy'), { variant: 'warning' });
+      return;
+    }
+    let sources: DropSource[];
+    try {
+      sources = captureSFTPDrop(data);
+    } catch (error) {
+      this.reportDropScanError(error);
+      return;
+    }
+    if (!sources.length) return;
+
+    const batch: DropBatch = {
+      controller: new AbortController(), target: this.currentPath, navigation: this.navigationGeneration,
+      running: false, inFile: false,
+    };
+    this.droppedUpload = batch;
+    void this.enqueueUploadWork(() => this.runDroppedUpload(sources, batch));
+  }
+
+  private reportDropScanError(error: unknown): void {
+    const code = error instanceof SFTPDropError ? error.code : 'unreadable';
+    const key = {
+      limit: 'sftp.dropLimit', invalid: 'sftp.dropInvalid', unreadable: 'sftp.dropUnreadable',
+      timeout: 'sftp.dropScanTimeout',
+    } as const;
+    notify(t(key[code]), { variant: 'warning', duration: 6000 });
+  }
+
+  private async runDroppedUpload(sources: DropSource[], batch: DropBatch): Promise<boolean> {
+    const { signal } = batch.controller;
+    batch.running = true;
+    let touched = false;
+    let files = 0;
+    let dirs = 0;
+    let skipped = 0;
+    let firstIssue = '';
+    let blockedPrefix = '';
+    try {
+      if (!this.downloadActive) this.showProgress(t('sftp.dropScanning'), 0);
+      const tasks = await planSFTPDrop(sources, batch.target, signal);
+      for (const [index, task] of tasks.entries()) {
+        if (signal.aborted) break;
+        if (blockedPrefix && task.path.startsWith(blockedPrefix)) {
+          skipped++;
+          continue;
+        }
+        blockedPrefix = '';
+        touched = true;
+        if (task.kind === 'directory') {
+          if (!this.downloadActive) {
+            this.showProgress(t('sftp.dropPreparing', { path: task.path }), index / tasks.length * 100);
+          }
+          const result = await this.requestDropStep('mkdir', task.path, signal);
+          if (signal.aborted) break;
+          if (result === 'ok') {
+            dirs++;
+            continue;
+          }
+          if (result === 'timeout') {
+            firstIssue = t('sftp.dropDirectoryTimeout', { path: task.path });
+            skipped += tasks.length - index;
+            break;
+          }
+          blockedPrefix = `${task.path}/`;
+          firstIssue ||= t(result === 'conflict' ? 'sftp.dropPathConflict' : 'sftp.dropDirectoryFailed', { path: task.path });
+          skipped++;
+          continue;
+        }
+        batch.inFile = true;
+        try {
+          if (await this.uploadSingleFile(task.file, task.parent, false, batch)) files++;
+          else if (!signal.aborted) skipped++;
+        } catch {
+          if (!signal.aborted) {
+            firstIssue ||= t('sftp.dropFileFailed', { path: task.path });
+            skipped++;
+          }
+        } finally {
+          batch.inFile = false;
+        }
+      }
+      if (!signal.aborted) {
+        const summary = t('sftp.dropSummary', { files, dirs, skipped });
+        notify(firstIssue ? `${summary} ${firstIssue}` : summary, {
+          variant: skipped ? 'warning' : 'success', duration: skipped ? 7000 : 3000,
+        });
+      }
+      return !signal.aborted && skipped === 0;
+    } catch (error) {
+      if (!signal.aborted) this.reportDropScanError(error);
+      return false;
+    } finally {
+      // Teardown clears this identity before outstanding file/directory callbacks can run.
+      if (this.droppedUpload === batch) {
+        this.droppedUpload = null;
+        if (!this.downloadActive) this.hideProgress();
+        if (signal.aborted) {
+          notify(t('sftp.dropCancelled'), { variant: 'info' });
+          this.setIdleStatus(t('sftp.uploadCancelled'));
+        } else {
+          this.setIdleStatus(this.getItemsStatus());
+        }
+        if (touched && this.visible && this.sftpReady && this.currentPath === batch.target &&
+            this.navigationGeneration === batch.navigation) this.refresh();
+      }
+    }
+  }
+
+  private requestDropStep(operation: DropStep['operation'], path?: string, signal?: AbortSignal): Promise<DropStepResult> {
+    if (signal?.aborted || !this.visible || !this.sftpReady) return Promise.resolve('aborted');
+    if (this.dropStep) return Promise.resolve('failed');
+    return new Promise((resolve) => {
+      const id = crypto.randomUUID();
+      const abort = () => finish('aborted');
+      const timer = setTimeout(() => finish('timeout'), DROP_STEP_TIMEOUT_MS);
+      const finish = (result: DropStepResult) => {
+        if (this.dropStep?.id !== id) return;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
+        this.dropStep = null;
+        resolve(result);
+      };
+      this.dropStep = { id, operation, path, finish };
+      signal?.addEventListener('abort', abort, { once: true });
+      try {
+        this.sendJSON(operation === 'mkdir'
+          ? { type: 'sftp_mkdir', requestId: id, path, ensureDirectory: true }
+          : { type: 'sftp_upload_cancel', requestId: id });
+      } catch {
+        finish('failed');
+      }
+    });
+  }
+
+  private handleDropReply(msg: any): boolean {
+    if (typeof msg?.requestId !== 'string') return false;
+    const operation = msg.type === 'sftp_mkdir_result' ? 'mkdir'
+      : msg.type === 'sftp_upload_cancelled' ? 'upload'
+      : msg.type === 'sftp_error' ? msg.operation : undefined;
+    if (operation !== 'mkdir' && operation !== 'upload') return false;
+    const step = this.dropStep;
+    if (step && step.id === msg.requestId && step.operation === operation) {
+      if (msg.type === 'sftp_error') {
+        step.finish(operation === 'mkdir' && msg.code === 'not_directory' ? 'conflict' : 'failed');
+      } else if (msg.type === 'sftp_upload_cancelled' || (msg.path === step.path && msg.success === true)) {
+        step.finish('ok');
+      }
+    }
+    return true; // Never deliver stale tagged replies to manual mkdir or the file upload waiter.
+  }
+
   // File upload
   private queueUploadFiles(files: File[]): void {
     const batch = files.slice();
@@ -1130,6 +1415,13 @@ export class SFTPPanel {
     targetPath: string,
     options: { overwriteFirst?: boolean; reportError?: boolean } = {}
   ): Promise<boolean> {
+    return this.enqueueUploadWork(
+      () => this.uploadSingleFile(file, targetPath, options.overwriteFirst === true),
+      options.reportError !== false
+    );
+  }
+
+  private enqueueUploadWork(work: () => Promise<boolean>, reportError = true): Promise<boolean> {
     const generation = this.uploadQueueGeneration;
     const queuedBehindExistingWork = this.uploadQueuePending > 0;
     this.uploadQueuePending++;
@@ -1140,18 +1432,18 @@ export class SFTPPanel {
     }
 
     const run = this.uploadQueueTail.then(async () => {
+      if (generation !== this.uploadQueueGeneration || !this.visible) return false;
       if (queuedBehindExistingWork) {
         this.uploadQueuedFiles = Math.max(0, this.uploadQueuedFiles - 1);
         this.setQueueStatus();
       }
-      if (generation !== this.uploadQueueGeneration || !this.visible) return false;
-      return this.uploadSingleFile(file, targetPath, options.overwriteFirst === true);
+      return work();
     });
 
     const tail: Promise<void> = run.then(
       () => undefined,
       (e) => {
-        if (options.reportError !== false) {
+        if (reportError && generation === this.uploadQueueGeneration) {
           this.showError(
             t('sftp.uploadFailed', { message: e instanceof Error ? e.message : String(e) })
           );
@@ -1169,7 +1461,16 @@ export class SFTPPanel {
     return run;
   }
 
+  private clearDropOnDisconnect(): void {
+    if (!this.droppedUpload) return;
+    this.resetUploadQueue();
+    this.hideProgress();
+  }
+
   private resetUploadQueue(): void {
+    this.droppedUpload?.controller.abort();
+    this.droppedUpload = null;
+    this.dropStep?.finish('aborted');
     const cancelActiveUpload = this.uploadActive;
     this.uploadQueueGeneration++;
     this.uploadQueuePending = 0;
@@ -1185,9 +1486,15 @@ export class SFTPPanel {
   private async uploadSingleFile(
     file: File,
     targetPath: string,
-    overwriteFirst: boolean = false
+    overwriteFirst: boolean = false,
+    batch?: DropBatch
   ): Promise<boolean> {
     const path = targetPath === '/' ? `/${file.name}` : `${targetPath}/${file.name}`;
+    const generation = this.uploadQueueGeneration;
+    const checkBatch = () => {
+      if (generation !== this.uploadQueueGeneration) throw new Error(t('sftp.uploadCancelled'));
+      batch?.controller.signal.throwIfAborted();
+    };
 
     let sendOffset = 0;
     let acknowledged = 0;
@@ -1219,6 +1526,7 @@ export class SFTPPanel {
       const readyPromise = this.uploadWaiter.waitReady();
       this.sendJSON({ type: 'sftp_upload_start', path, size: file.size, overwrite: overwriteFirst });
       let startResult = await readyPromise;
+      checkBatch();
 
       if (startResult.status === 'conflict') {
         const existingSize = startResult.conflict.existingSize;
@@ -1238,6 +1546,7 @@ export class SFTPPanel {
             variant: 'info',
           });
 
+          checkBatch();
           if (this.uploadCancelRequested || !this.visible) {
             this.uploadActive = false;
             this.setIdleStatus(t('sftp.uploadSkipped'));
@@ -1270,6 +1579,7 @@ export class SFTPPanel {
             cancelText: t('common.cancel'),
             variant: 'danger',
           });
+          checkBatch();
           if (!confirmed || this.uploadCancelRequested || !this.visible) {
             this.uploadActive = false;
             this.setIdleStatus(t('sftp.uploadSkipped'));
@@ -1282,6 +1592,7 @@ export class SFTPPanel {
         }
       }
 
+      checkBatch();
       if (startResult.status !== 'ready') {
         throw new Error(t('sftp.uploadConflictUnresolved'));
       }
@@ -1290,12 +1601,16 @@ export class SFTPPanel {
         // 对已有远端数据前缀进行流式哈希累加
         const prefixBlob = file.slice(0, resumeOffset);
         const prefixReader = prefixBlob.stream().getReader();
-        while (true) {
-          const { done, value } = await prefixReader.read();
-          if (done) break;
-          if (value) hasher.update(value);
+        try {
+          while (true) {
+            const { done, value } = await prefixReader.read();
+            checkBatch();
+            if (done) break;
+            if (value) hasher.update(value);
+          }
+        } finally {
+          prefixReader.releaseLock();
         }
-        prefixReader.releaseLock();
 
         reader = file.slice(resumeOffset).stream().getReader();
         sendOffset = resumeOffset;
@@ -1318,6 +1633,7 @@ export class SFTPPanel {
       const readNextChunk = async (): Promise<Uint8Array | null> => {
         while (!pendingChunk || pendingChunkOffset >= pendingChunk.length) {
           const { done, value } = await reader!.read();
+          checkBatch();
           if (done) return null;
           pendingChunk = value;
           pendingChunkOffset = 0;
@@ -1331,10 +1647,12 @@ export class SFTPPanel {
       };
 
       const sendNextChunk = async (): Promise<boolean> => {
+        checkBatch();
         if (this.uploadCancelRequested) {
           throw new Error(t('sftp.uploadCancelled'));
         }
         const value = await readNextChunk();
+        checkBatch();
         if (!value) return false;
         this.sendBinary(value);
         sendOffset += value.length;
@@ -1342,6 +1660,7 @@ export class SFTPPanel {
       };
 
       while (sendOffset < file.size || acknowledged < file.size) {
+        checkBatch();
         if (this.uploadCancelRequested) {
           await this.waitForUploadCancel();
           return false;
@@ -1411,12 +1730,31 @@ export class SFTPPanel {
         }
       }
 
+      checkBatch();
       const expectedHash = hasher.digest();
       const completePromise = this.uploadWaiter.waitComplete();
       this.sendJSON({ type: 'sftp_upload_end', expectedHash });
       await completePromise;
+      checkBatch();
       return true;
     } catch (e) {
+      if (generation !== this.uploadQueueGeneration) return false;
+      if (batch) {
+        this.uploadWaiter.reset();
+        const result = await this.requestDropStep('upload');
+        if (generation !== this.uploadQueueGeneration) return false;
+        if (result !== 'ok') {
+          // Without a cleanup acknowledgement we cannot safely start the next stream.
+          this.resetUploadQueue();
+          this.closeWebSocket(1000, 'SFTP upload cleanup unconfirmed');
+          this.hideProgress();
+          this.showError(t('sftp.dropCleanupFailed'));
+          return false;
+        }
+        this.uploadWaiter.reset(); // Discard progress from before the ordered cancel acknowledgement.
+        if (batch.controller.signal.aborted) return false;
+        throw e;
+      }
       if (this.uploadCancelRequested) {
         await this.waitForUploadCancel();
         this.uploadWaiter.reset();
@@ -1427,10 +1765,12 @@ export class SFTPPanel {
       this.uploadWaiter.reset();
       throw e;
     } finally {
-      this.uploadActive = false;
-      this.uploadCancelRequested = false;
-      this.uploadCancelConfirmed = false;
-      this.uploadCancelWaiter = null;
+      if (generation === this.uploadQueueGeneration) {
+        this.uploadActive = false;
+        this.uploadCancelRequested = false;
+        this.uploadCancelConfirmed = false;
+        this.uploadCancelWaiter = null;
+      }
       reader?.releaseLock();
     }
   }
@@ -1441,16 +1781,106 @@ export class SFTPPanel {
   }
 
   private downloadEntries(entries: SFTPFileEntry[]): void {
-    entries
-      .filter((entry) => !entry.isDir)
-      .forEach((entry) => {
-        const path =
-          this.currentPath === '/' ? `/${entry.name}` : `${this.currentPath}/${entry.name}`;
-        this.queueDownloadFile(path, entry.name);
+    if (entries.length === 0 || !this.visible || !this.sftpReady) return;
+
+    const basePath = this.currentPath;
+    const toPath = (entry: SFTPFileEntry): string =>
+      basePath === '/' ? `/${entry.name}` : `${basePath}/${entry.name}`;
+
+    // 选中项包含文件夹（单个/多个文件夹，或文件夹与文件混选）时，打包为单个 ZIP 流式下载
+    if (entries.some((entry) => entry.isDir)) {
+      const paths = entries.map(toPath);
+      if (paths.length > SFTP_ARCHIVE_POLICY.maxTopLevelPaths) {
+        this.showError(
+          t('sftp.archiveTooManyItems', { max: SFTP_ARCHIVE_POLICY.maxTopLevelPaths })
+        );
+        return;
+      }
+      const filename = buildArchiveFilename(
+        basePath,
+        entries.map((entry) => entry.name)
+      );
+      this.queueDownloadArchive(paths, filename);
+      return;
+    }
+
+    // 仅选中普通文件时保持直接单文件/顺序文件下载
+    if (!entries.some((entry) => entry.isLink)) {
+      entries.forEach((entry) => {
+        this.queueDownloadFile(toPath(entry), entry.name);
       });
+      return;
+    }
+
+    // 包含软链接时先解析目标类型：指向目录的软链接（单独或与文件混选）同样走打包下载
+    void this.downloadEntriesWithSymlinks(entries, basePath);
   }
 
-  private queueDownloadFile(path: string, filename: string): void {
+  private async downloadEntriesWithSymlinks(
+    entries: SFTPFileEntry[],
+    basePath: string
+  ): Promise<void> {
+    const navGen = this.navigationGeneration;
+    const resolveGen = ++this.downloadResolveGeneration;
+    const toPath = (entry: SFTPFileEntry): string =>
+      basePath === '/' ? `/${entry.name}` : `${basePath}/${entry.name}`;
+
+    let hasResolvedDir = false;
+    const validEntries: SFTPFileEntry[] = [];
+
+    for (const entry of entries) {
+      if (
+        !this.visible ||
+        !this.sftpReady ||
+        this.navigationGeneration !== navGen ||
+        this.downloadResolveGeneration !== resolveGen
+      ) {
+        return;
+      }
+      if (!entry.isLink) {
+        validEntries.push(entry);
+        continue;
+      }
+      const target = await this.linkResolver.resolve(toPath(entry));
+      if (
+        !this.visible ||
+        !this.sftpReady ||
+        this.navigationGeneration !== navGen ||
+        this.downloadResolveGeneration !== resolveGen
+      ) {
+        return;
+      }
+      if (!target) continue;
+      if (target.type === 'dir') {
+        hasResolvedDir = true;
+      }
+      validEntries.push(entry);
+    }
+
+    if (validEntries.length === 0) return;
+
+    if (hasResolvedDir) {
+      const paths = validEntries.map(toPath);
+      if (paths.length > SFTP_ARCHIVE_POLICY.maxTopLevelPaths) {
+        this.showError(
+          t('sftp.archiveTooManyItems', { max: SFTP_ARCHIVE_POLICY.maxTopLevelPaths })
+        );
+        return;
+      }
+      const filename = buildArchiveFilename(
+        basePath,
+        validEntries.map((entry) => entry.name)
+      );
+      this.queueDownloadArchive(paths, filename);
+      return;
+    }
+
+    validEntries.forEach((entry) => {
+      this.queueDownloadFile(toPath(entry), entry.name);
+    });
+  }
+
+  private enqueueDownloadTask(task: () => Promise<void>): void {
     const generation = this.downloadQueueGeneration;
     const queuedBehindExistingWork = this.downloadQueuePending > 0;
     this.downloadQueuePending++;
@@ -1466,7 +1896,7 @@ export class SFTPPanel {
         this.setQueueStatus();
       }
       if (generation !== this.downloadQueueGeneration || !this.visible) return;
-      await this.downloadFile(path, filename);
+      await task();
     });
 
     this.downloadQueueTail = run
@@ -1484,11 +1914,22 @@ export class SFTPPanel {
     void this.downloadQueueTail;
   }
 
+  private queueDownloadFile(path: string, filename: string): void {
+    this.enqueueDownloadTask(() => this.downloadFile(path, filename));
+  }
+
+  private queueDownloadArchive(paths: string[], filename: string): void {
+    this.enqueueDownloadTask(() => this.downloadArchive(paths, filename));
+  }
+
   private resetDownloadQueue(): void {
     this.downloadQueueGeneration++;
+    this.downloadResolveGeneration++;
+    this.linkResolver.cancel();
     this.downloadQueuePending = 0;
     this.downloadQueuedFiles = 0;
     this.downloadActive = false;
+    this.downloadIsArchive = false;
     this.downloadCancelRequested = false;
     this.downloadQueueTail = Promise.resolve();
     this.rejectDownloadWaiter(t('sftp.downloadCancelled'));
@@ -1496,6 +1937,7 @@ export class SFTPPanel {
 
   private async downloadFile(path: string, filename: string): Promise<void> {
     this.downloadActive = true;
+    this.downloadIsArchive = false;
     this.downloadCancelRequested = false;
     this.setQueueStatus();
     this.downloadWaiter = new Deferred<void>();
@@ -1509,27 +1951,122 @@ export class SFTPPanel {
       // The triggering SFTP error/close handler already updated the UI.
     } finally {
       this.downloadActive = false;
+      this.downloadIsArchive = false;
       this.downloadCancelRequested = false;
       this.downloadChunks = [];
       this.downloadFilename = '';
     }
   }
 
-  private onDownloadStart(filename: string): void {
-    this.downloadFilename = filename;
+  private async downloadArchive(paths: string[], filename: string): Promise<void> {
+    this.downloadActive = true;
+    this.downloadIsArchive = true;
+    this.downloadCancelRequested = false;
+    this.setQueueStatus();
+    this.downloadWaiter = new Deferred<void>();
     this.downloadChunks = [];
-    this.showProgress(t('sftp.downloading', { name: filename }), 0);
+    this.downloadFilename = filename;
+    this.sendJSON({ type: 'sftp_download_archive', paths, filename });
+    this.showProgress(t('sftp.archiveScanning', { name: filename }), 0);
+    try {
+      await this.downloadWaiter.promise;
+    } catch {
+      // The triggering SFTP error/close handler already updated the UI.
+    } finally {
+      this.downloadActive = false;
+      this.downloadIsArchive = false;
+      this.downloadCancelRequested = false;
+      this.downloadChunks = [];
+      this.downloadFilename = '';
+    }
   }
 
-  private onDownloadProgress(loaded: number, total: number): void {
+  private onDownloadScan(
+    filename: string | undefined,
+    files: number,
+    dirs: number,
+    bytes: number
+  ): void {
+    if (!this.downloadActive || this.downloadCancelRequested) return;
+    if (typeof filename === 'string' && filename) {
+      this.downloadFilename = filename;
+    }
+    const safeFiles = Number.isFinite(files) ? Math.max(0, Math.floor(files)) : 0;
+    const safeDirs = Number.isFinite(dirs) ? Math.max(0, Math.floor(dirs)) : 0;
+    const safeBytes = Number.isFinite(bytes) ? Math.max(0, bytes) : 0;
+    if (safeFiles === 0 && safeDirs === 0) {
+      this.showProgress(t('sftp.archiveScanning', { name: this.downloadFilename }), 0);
+      return;
+    }
+    this.showProgress(
+      t('sftp.archiveScanningProgress', {
+        files: safeFiles,
+        dirs: safeDirs,
+        size: this.formatSize(safeBytes),
+      }),
+      0
+    );
+  }
+
+  private onDownloadStart(filename: string, isArchive = false): void {
+    if (this.downloadCancelRequested) return;
+    this.downloadFilename = filename;
+    this.downloadIsArchive = isArchive;
+    this.downloadChunks = [];
+    this.showProgress(
+      t(isArchive ? 'sftp.archiving' : 'sftp.downloading', { name: filename }),
+      0
+    );
+  }
+
+  private onDownloadProgress(
+    loaded: number,
+    total: number,
+    isArchive = false,
+    completedFiles?: number,
+    totalFiles?: number
+  ): void {
+    if (this.downloadCancelRequested) return;
+    if (isArchive || this.downloadIsArchive) {
+      const percent = total > 0 ? Math.min(100, (loaded / total) * 100) : 0;
+      const progressPercent = this.container.querySelector('#sftp-progress-percent')!;
+      const progressBar = this.container.querySelector('#sftp-progress-bar')! as HTMLElement;
+      const progressText = this.container.querySelector('#sftp-progress-text')!;
+
+      progressPercent.textContent = Math.round(percent) + '%';
+      progressBar.style.width = percent + '%';
+
+      const loadedStr = this.formatSize(loaded);
+      const totalStr = this.formatSize(total);
+      if (
+        typeof completedFiles === 'number' &&
+        typeof totalFiles === 'number' &&
+        totalFiles > 0
+      ) {
+        progressText.textContent = t('sftp.archiveProgress', {
+          name: this.downloadFilename,
+          completed: completedFiles,
+          total: totalFiles,
+          loaded: loadedStr,
+          totalSize: totalStr,
+        });
+      } else {
+        progressText.textContent = `${t('sftp.archiving', { name: this.downloadFilename })} (${loadedStr} / ${totalStr})`;
+      }
+      return;
+    }
     this.updateProgress(loaded, total);
   }
 
-  private onDownloadDone(filename: string): void {
+  private onDownloadDone(
+    filename: string,
+    options: { isArchive?: boolean; skippedCount?: number } = {}
+  ): void {
     if (this.downloadCancelRequested || !this.downloadWaiter) {
       this.downloadChunks = [];
       this.downloadFilename = '';
       this.downloadActive = false;
+      this.downloadIsArchive = false;
       this.downloadCancelRequested = false;
       this.hideProgress();
       this.setIdleStatus(t('sftp.downloadCancelled'));
@@ -1537,7 +2074,10 @@ export class SFTPPanel {
       return;
     }
 
-    const blob = new Blob(this.downloadChunks, { type: 'application/octet-stream' });
+    const isArchive = options.isArchive === true || this.downloadIsArchive;
+    const blob = new Blob(this.downloadChunks, {
+      type: isArchive ? 'application/zip' : 'application/octet-stream',
+    });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -1550,8 +2090,14 @@ export class SFTPPanel {
     this.downloadChunks = [];
     this.downloadFilename = '';
     this.downloadActive = false;
+    this.downloadIsArchive = false;
     this.hideProgress();
     this.setIdleStatus(this.getItemsStatus());
+    if (options.skippedCount && options.skippedCount > 0) {
+      notify(t('sftp.archiveSkippedNotice', { name: filename, skipped: options.skippedCount }), {
+        variant: 'warning',
+      });
+    }
     this.resolveDownloadWaiter();
   }
 
@@ -1559,6 +2105,7 @@ export class SFTPPanel {
     this.downloadChunks = [];
     this.downloadFilename = '';
     this.downloadActive = false;
+    this.downloadIsArchive = false;
     this.downloadCancelRequested = false;
     this.hideProgress();
     this.setIdleStatus(t('sftp.downloadCancelled'));
@@ -1629,6 +2176,13 @@ export class SFTPPanel {
   }
 
   private cancelCurrentTransfer(): void {
+    const batch = this.droppedUpload;
+    if (batch?.running && (batch.inFile || !this.downloadActive)) {
+      batch.controller.abort();
+      if (batch.inFile) this.uploadWaiter.reject(t('sftp.uploadCancelled'));
+      this.setStatus(t('sftp.uploadCancelled'));
+      return;
+    }
     if (this.uploadActive) {
       this.uploadCancelRequested = true;
       this.uploadCancelConfirmed = true;
@@ -1664,6 +2218,12 @@ export class SFTPPanel {
 
   private onUploadComplete(path?: string, _hash?: string, hashMatch?: boolean): void {
     this.uploadWaiter.resolveComplete();
+    if (this.droppedUpload?.inFile) {
+      if (hashMatch === false && path) {
+        notify(t('sftp.hashMismatch', { name: path.split('/').pop() || path }), { variant: 'warning', duration: 6000 });
+      }
+      return;
+    }
     this.uploadActive = false;
     this.uploadCancelRequested = false;
     this.uploadCancelConfirmed = false;
@@ -1796,7 +2356,6 @@ export class SFTPPanel {
     if (!breadcrumbsEl) return;
 
     const crumbs = parsePathBreadcrumbs(path);
-    // pi-lens-ignore: no-inner-html, ts-xss-dom-sink
     breadcrumbsEl.innerHTML = crumbs
       .map((crumb, idx) => {
         const isLast = idx === crumbs.length - 1;
@@ -2003,6 +2562,11 @@ export class SFTPPanel {
       return true;
     }
 
+    if (this.droppedUpload?.running) {
+      this.setStatus(t('sftp.dropInProgress'));
+      return true;
+    }
+
     return false;
   }
 
@@ -2047,6 +2611,7 @@ export class SFTPPanel {
     this.editorCoordinator.dispose();
     this.closeWebSocket(1000, 'SFTP panel disposed');
     document.removeEventListener('keydown', this.keydownHandler);
+    this.mobileLayout.removeEventListener('change', this.layoutChanged);
     this.entryRows.clear();
     this.highlightedNames.clear();
     this.container.remove();

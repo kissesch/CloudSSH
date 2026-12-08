@@ -13,7 +13,7 @@ test.beforeEach(async ({ page }) => {
   await page.route('**/api/config', (route) => {
     if (route.request().method() !== 'GET') return route.fallback();
     return route.fulfill({ json: {
-      authMode: 'cf_access', cfAccessEmail: 'preview@example.com', cfAccessTeamName: 'example-team',
+      authMode: 'cf_access', cfAccessEmail: 'preview@example.com',
       turnstileEnabled: false, sitekey: '', githubAuthEnabled: false, githubAuthRequired: false,
       sshSharingEnabled: false,
     } });
@@ -171,28 +171,36 @@ test.describe('narrow and touch', () => {
   }
 });
 
-for (const theme of themes) {
-  test(`${theme}: anonymous form also shows all five port digits`, async ({ page }) => {
-    await page.setViewportSize({ width: 1280, height: 720 });
-    await page.route('**/api/auth/me', (route) => {
-      if (route.request().method() !== 'GET') return route.fallback();
-      return route.fulfill({ status: 401, json: { error: 'unauthorized' } });
-    });
-    await page.route('**/api/config', (route) => {
-      if (route.request().method() !== 'GET') return route.fallback();
-      return route.fulfill({ json: {
-        authMode: 'anonymous', turnstileEnabled: false, githubAuthEnabled: false, githubAuthRequired: false,
-      } });
-    });
-    await page.addInitScript((value) => localStorage.setItem('cloudssh_theme_selection', value), theme);
-    await page.goto('/?lang=en-US');
-    await page.locator('#port').fill('65535');
-    await page.evaluate(() => document.fonts.ready);
-    const port = await portGeometry(page, '#port');
-    expect(port.textSpace).toBeGreaterThanOrEqual(port.textWidth + 2);
-    expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1);
+test('anonymous form shows all five port digits in each theme', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.route('**/api/auth/me', (route) => {
+    if (route.request().method() !== 'GET') return route.fallback();
+    return route.fulfill({ status: 401, json: { error: 'unauthorized' } });
   });
-}
+  await page.route('**/api/config', (route) => {
+    if (route.request().method() !== 'GET') return route.fallback();
+    return route.fulfill({ json: {
+      authMode: 'anonymous', turnstileEnabled: false, githubAuthEnabled: false, githubAuthRequired: false,
+    } });
+  });
+  await page.goto('/?lang=en-US');
+  await page.locator('#port').fill('65535');
+  for (const theme of themes) {
+    await test.step(theme, async () => {
+      await page.evaluate(async (name) => {
+        const themePath = '/src/theme.ts';
+        const { applyBuiltInTheme } = await import(themePath);
+        applyBuiltInTheme(name);
+        await document.fonts.ready;
+      }, theme);
+      await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+      const port = await portGeometry(page, '#port');
+      expect(port.visible).toBe(true);
+      expect(port.textSpace).toBeGreaterThanOrEqual(port.textWidth + 2);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1);
+    });
+  }
+});
 
 test('five-digit ports keep native bounds and save numeric values in add/edit flows', async ({ page }) => {
   const requests: Array<Record<string, unknown>> = [];
@@ -203,6 +211,16 @@ test('five-digit ports keep native bounds and save numeric values in add/edit fl
     return route.fulfill({ json: { ...savedServer, ...body } });
   });
   await openModal(page, 'liquid-glass');
+  const save = page.locator('#server-submit-btn');
+  await expect(save).toBeDisabled();
+  await page.locator('#server-name').fill(` ${savedServer.name} `);
+  await page.locator('#server-tags').fill('  preview, preview  ');
+  await expect(save).toBeDisabled();
+  await page.locator('#modal-auth-tab-none').click();
+  await expect(save).toBeEnabled();
+  await page.locator('#modal-auth-tab-cf-ca').click();
+  await expect(save).toBeDisabled();
+  await page.locator('#server-form').dispatchEvent('submit');
   for (const value of ['0', '65536', '22.5', '']) {
     await page.locator('#server-port').fill(value);
     expect(await page.locator('#server-port').evaluate((input) => (input as HTMLInputElement).validity.valid)).toBe(false);
@@ -210,7 +228,9 @@ test('five-digit ports keep native bounds and save numeric values in add/edit fl
     expect(requests).toHaveLength(0);
   }
   await page.locator('#server-port').fill('65535');
-  await page.locator('#server-submit-btn').click();
+  await expect(save).toBeDisabled();
+  await page.locator('#server-name').fill('Updated layout preview');
+  await save.click();
   await expect.poll(() => requests.length).toBe(1);
   expect(requests[0].port).toBe(65535);
   await page.locator('#add-server-btn').click();

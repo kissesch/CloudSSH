@@ -18,6 +18,57 @@ async function mount(page: import('@playwright/test').Page, locale = 'zh-CN') {
   });
 }
 
+test.describe('移动端建议与恢复入口', () => {
+  test.use({ hasTouch: true });
+  test('手机和平板隐藏四个建议但保留任务恢复，桌面仍显示建议', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await mount(page);
+    const chips = page.locator('#agent-quick-chips');
+    for (const width of [390, 900]) {
+      await page.setViewportSize({ width, height: 844 });
+      await expect(chips.locator('[data-prompt-key]:visible')).toHaveCount(0);
+      await expect(chips).toBeHidden();
+      expect(await chips.evaluate((el) => el.getBoundingClientRect().height)).toBe(0);
+    }
+    await page.evaluate(() => (window as any).__responsesAgent.panel.renderResumeChip());
+    await expect(page.locator('#agent-resume-task-chip')).toBeVisible();
+    await expect(chips.locator('[data-prompt-key]:visible')).toHaveCount(0);
+    await page.evaluate(() => (window as any).__responsesAgent.panel.removeResumeChip());
+    await expect(chips).toBeHidden();
+    await page.setViewportSize({ width: 1280, height: 844 });
+    await expect(chips.locator('[data-prompt-key]:visible')).toHaveCount(4);
+    await chips.locator('[data-prompt-key]').first().click();
+    await expect(page.locator('#agent-input')).not.toHaveValue('');
+    expect(await page.evaluate(() => (window as any).__responsesAgent.sent)).toEqual([]);
+  });
+});
+
+test('assistant SVG remains consistent through thinking, completion, cancellation and reactivation', async ({ page }) => {
+  await mount(page);
+  await expect(page.locator('.agent-panel-header svg[data-assistant-glyph="agent"]')).toBeAttached();
+  await page.evaluate(() => {
+    const { panel, sent } = (window as any).__responsesAgent;
+    panel.sendMessage('Inspect without running tools');
+    const requestId = sent.at(-1).requestId;
+    panel.handleAgentFrame({ subType: 'run_start', runId: 1, requestId });
+    panel.handleAgentFrame({ subType: 'thinking', runId: 1, requestId, iteration: 0 });
+  });
+  await expect(page.locator('.tp-icon svg[data-assistant-glyph="agent"]')).toBeAttached();
+  await page.evaluate(() => {
+    const { panel, sent } = (window as any).__responsesAgent;
+    panel.handleAgentFrame({ subType: 'run_end', runId: 1, requestId: sent.at(-1).requestId, outcome: 'completed' });
+  });
+  await expect(page.locator('.tp-icon')).toHaveText('check_circle');
+  await expect(page.locator('.tp-icon')).toHaveClass(/material-symbols-outlined/);
+  await page.evaluate(() => (window as any).__responsesAgent.panel.reactivateThinkingProcess());
+  await expect(page.locator('.tp-icon svg[data-assistant-glyph="agent"]')).toBeAttached();
+  await expect(page.locator('.tp-icon')).not.toHaveClass(/material-symbols-outlined/);
+  await page.evaluate(() => (window as any).__responsesAgent.panel.markLastActiveMessageAborted());
+  await expect(page.locator('.tp-icon')).toHaveText('cancel');
+  await page.evaluate(() => (window as any).__responsesAgent.panel.reactivateThinkingProcess());
+  await expect(page.locator('.tp-icon svg[data-assistant-glyph="agent"]')).toBeAttached();
+});
+
 test('Responses text completion does not finish the task; run_end does', async ({ page }) => {
   await mount(page);
   await page.locator('#agent-input').fill('检查服务器');
@@ -321,6 +372,8 @@ test('model token budgets are derived and saved without resending the API key', 
     writes.push(route.request().postDataJSON());
     return route.fulfill({ json: { success: true } });
   });
+  await page.route('**/api/ai/models', route => route.request().method() === 'POST'
+    ? route.fulfill({ json: { models: [{ id: config.model }, { id: 'gpt-6-luna' }] } }) : route.fallback());
   await page.goto('/?lang=en-US');
   await page.evaluate(async () => {
     const module = await (window as any).eval("import('/src/ai-config.ts')");
@@ -328,8 +381,23 @@ test('model token budgets are derived and saved without resending the API key', 
     (window as any).__aiBudgetPanel.show();
   });
   await expect(page.locator('#ai-budget-note')).toHaveCount(0);
-  await page.locator('#ai-model').fill('gpt-6-luna');
-  await page.locator('#ai-save-btn').click();
+  const save = page.locator('#ai-save-btn');
+  await expect(page.locator('#ai-model')).toHaveValue(config.model);
+  await expect(save).toBeDisabled();
+  await page.locator('#ai-base-url').fill(`${config.base_url}/responses/`);
+  await expect(save).toBeDisabled();
+  await page.locator('#ai-api-key').fill('temporary-key');
+  await expect(save).toBeEnabled();
+  await page.locator('#ai-api-key').fill('');
+  await expect(save).toBeDisabled();
+  await page.locator('#ai-config-form').dispatchEvent('submit');
+  await page.locator('#ai-fetch-models-btn').click();
+  const model = page.locator('#ai-model-options').getByText('gpt-6-luna', { exact: true });
+  await expect(model).toBeVisible();
+  await expect(save).toBeDisabled();
+  await model.click();
+  await expect(save).toBeEnabled();
+  await save.click();
   await expect.poll(() => writes.length).toBe(1);
   expect(writes[0]).toMatchObject({ model: 'gpt-6-luna' });
   expect(writes[0]).not.toHaveProperty('api_key');
@@ -490,6 +558,15 @@ for (const inline of [false, true]) {
         });
         await page.locator('.agent-user-edit-btn').focus();
         await page.locator('.agent-user-edit-btn').press('Enter');
+        const save = page.locator('.agent-user-edit-save');
+        const editor = page.locator('.agent-user-edit-textarea');
+        await expect(save).toBeDisabled();
+        await editor.fill('新问题');
+        await expect(save).toBeEnabled();
+        await editor.fill(' 原问题 ');
+        await expect(save).toBeDisabled();
+        await editor.press('Enter');
+        expect(await page.evaluate(() => (window as any).__responsesAgent.sent)).toEqual([]);
       }
       const input = page.locator(inline ? '.agent-user-edit-textarea' : '#agent-input');
       await input.focus();

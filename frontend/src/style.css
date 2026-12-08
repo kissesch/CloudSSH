@@ -1,4 +1,5 @@
 @import './assets/fonts/fonts.css';
+@import './app-modal.css';
 
 @tailwind base;
 @tailwind components;
@@ -13,6 +14,12 @@
 /* Native hidden also protects the initial HTML before JavaScript has chosen a page. */
 #app[hidden] {
   display: none;
+}
+
+/* Header/menu action buttons carry Tailwind flex and liquid-glass inline-flex rules;
+   ensure native [hidden] always suppresses unavailable entries such as admin GitHub binding. */
+.user-space-menu-action[hidden] {
+  display: none !important;
 }
 
 .app-loading-spinner {
@@ -55,6 +62,34 @@ html[data-ui-motion='reduced'] .app-loading-spinner {
   overflow: hidden;
   line-height: 1;
   white-space: nowrap;
+}
+
+/* First-party assistant glyphs share geometry across navigation and streamed messages. */
+.assistant-icon,
+[data-assistant-icon] {
+  display: inline-block;
+  width: 1em;
+  height: 1em;
+  flex: 0 0 auto;
+  vertical-align: middle;
+}
+.assistant-icon-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 32px;
+  min-height: 32px;
+  padding: 4px;
+  border-radius: var(--control-radius);
+}
+.assistant-icon-button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.assistant-icon-button [data-assistant-icon],
+.assistant-entry-icon,
+.mobile-more-menu [data-assistant-icon] {
+  font-size: 20px;
 }
 
 :root {
@@ -642,7 +677,48 @@ html {
 .mobile-selection-mode .xterm-screen canvas {
   touch-action: none;
   cursor: crosshair;
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
 }
+
+.terminal-selection-handle {
+  position: absolute;
+  z-index: 20;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  touch-action: none;
+  -webkit-touch-callout: none;
+  user-select: none;
+}
+.terminal-selection-handle::before {
+  content: '';
+  position: absolute;
+  left: var(--selection-anchor-x);
+  top: var(--selection-anchor-y);
+  width: var(--selection-stem-length);
+  height: 2px;
+  transform-origin: 0 50%;
+  transform: rotate(var(--selection-stem-angle));
+  background: var(--accent);
+}
+.terminal-selection-handle::after {
+  content: '';
+  position: absolute;
+  left: var(--selection-knob-x);
+  top: var(--selection-knob-y);
+  transform: translate(-50%, -50%);
+  width: 14px;
+  height: 14px;
+  border: 2px solid var(--bg-terminal);
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+.terminal-selection-handle[hidden] { display: none; }
 
 /* V3 效果注册表：扫描线/闪烁按 fx 开关门控（取代旧的 style=cyberpunk 硬编码） */
 html:not([data-fx-scanline='on']) .scanlines,
@@ -815,9 +891,18 @@ select optgroup {
   cursor: pointer;
 }
 
-.cyber-button:hover {
+.cyber-button:hover:where(:not(:disabled)) {
   background-color: var(--accent);
   color: var(--on-accent);
+}
+
+.cyber-button:disabled {
+  background: var(--bg-surface);
+  color: var(--on-surface-variant);
+  border-color: var(--border);
+  opacity: 0.55;
+  cursor: not-allowed;
+  box-shadow: none;
 }
 
 /* 按压回弹：--press-scale 随 motion 档位收敛（none 时为 1 即禁用） */
@@ -1266,6 +1351,44 @@ select optgroup {
   grid-template-columns: minmax(0, 1fr);
 }
 
+.server-credential-source-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+#server-credential-source {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#server-credential-manage-btn {
+  max-width: 100%;
+  white-space: nowrap;
+}
+
+.server-credential-ref-card {
+  padding: 10px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--control-radius, 6px);
+  background: var(--bg-elevated);
+}
+
+.cred-card {
+  border-radius: var(--card-radius, 8px);
+}
+
+.cred-fp-btn {
+  background: transparent;
+  border: 0;
+  padding: 0;
+}
+
 .server-modal-actions {
   display: flex;
   justify-content: flex-end;
@@ -1467,6 +1590,19 @@ html[data-ui-motion='none'] .skeleton-line {
   position: relative;
   overflow: hidden;
 }
+.sftp-entry-checkbox { display: none; }
+.sftp-selection-tools {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  gap: 8px;
+  padding: 4px 12px;
+  background: var(--bg-surface);
+}
+.sftp-selection-tools.hidden { display: none; }
+.sftp-selection-tools button { min-height: 44px; padding: 0 12px; color: var(--accent); }
+.sftp-multi-select .sftp-entry-checkbox { display: block; width: 20px; height: 20px; flex: 0 0 auto; accent-color: var(--accent); }
 
 .sftp-entry--enter {
   animation: sftp-entry-in var(--motion-normal) var(--spring-ease-gentle) backwards;
@@ -1693,12 +1829,6 @@ html[data-ui-motion='none'] .auth-aurora::after {
   }
 }
 
-/* Modal 遮罩 */
-.modal-overlay {
-  background: var(--modal-overlay);
-  -webkit-backdrop-filter: blur(var(--surface-blur)) saturate(var(--surface-saturate, 100%));
-  backdrop-filter: blur(var(--surface-blur)) saturate(var(--surface-saturate, 100%));
-}
 
 /* ==================== Unified Feedback ==================== */
 
@@ -1804,15 +1934,43 @@ html[data-ui-motion='none'] .auth-aurora::after {
 
 .app-dialog {
   --feedback-color: var(--accent-secondary);
-  width: min(440px, calc(100vw - 32px));
-  max-width: none;
-  margin: auto;
-  padding: 0;
-  color: var(--on-surface);
-  background: transparent;
-  border: 0;
-  overflow: visible;
+  --app-modal-accent: var(--feedback-color);
+  --app-modal-width: 440px;
 }
+
+.terminal-paste-dialog .app-dialog__panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-height: inherit;
+  overflow-y: auto;
+}
+.terminal-paste-dialog textarea {
+  flex: 1 1 auto;
+  min-height: 80px;
+  max-height: 35vh;
+  font-size: 16px;
+  resize: vertical;
+}
+.terminal-paste-dialog .app-dialog__message { margin-top: 0; }
+
+.terminal-remote-copy {
+  position: absolute;
+  z-index: 12;
+  inset-inline-end: 8px;
+  inset-block-start: 8px;
+  max-width: calc(100% - 16px);
+  min-height: 44px;
+  padding: 6px 14px;
+  border-radius: var(--control-radius);
+  color: var(--on-accent);
+  background: var(--accent);
+  font-weight: 600;
+  box-shadow: var(--shadow-floating);
+}
+.terminal-remote-copy:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+
+#tab-context-menu button:disabled { opacity: 0.4; cursor: default; }
 
 .app-dialog[data-variant="success"] {
   --feedback-color: var(--accent);
@@ -1824,55 +1982,20 @@ html[data-ui-motion='none'] .auth-aurora::after {
   --feedback-color: var(--error);
 }
 
-.app-dialog::backdrop {
-  background: var(--modal-overlay);
-  -webkit-backdrop-filter: blur(var(--surface-blur)) saturate(var(--surface-saturate, 100%));
-  backdrop-filter: blur(var(--surface-blur)) saturate(var(--surface-saturate, 100%));
+.app-modal--motion::backdrop {
   animation: app-dialog-backdrop-in var(--motion-normal) ease-out;
 }
 
-.app-dialog[open] .app-dialog__panel {
+.app-modal--motion[open] > .app-modal__panel {
   animation: app-dialog-in var(--motion-normal) var(--spring-ease);
 }
 
 .app-dialog__panel {
-  position: relative;
-  padding: 22px;
-  background: var(--bg-surface);
-  border: 1px solid color-mix(in srgb, var(--feedback-color) 50%, var(--border));
-  border-radius: var(--modal-radius);
-  box-shadow: var(--shadow-modal);
-  overflow: hidden;
-}
-
-.app-dialog__accent {
-  position: absolute;
-  top: 0;
-  left: 0;
-  width: 100%;
-  height: 2px;
-  background: linear-gradient(90deg, transparent, var(--feedback-color), transparent);
-}
-
-.app-dialog__header {
-  display: flex;
-  gap: 10px;
-  align-items: center;
-  padding-bottom: 14px;
-  border-bottom: 1px solid var(--border);
+  --app-modal-inset: 22px;
 }
 
 .app-dialog__icon {
-  color: var(--feedback-color);
-  font-size: 22px;
   font-variation-settings: "FILL" 1;
-}
-
-.app-dialog__title {
-  color: var(--feedback-color);
-  font-size: 13px;
-  font-weight: 700;
-  letter-spacing: 0.08em;
 }
 
 .app-dialog__message {
@@ -1979,83 +2102,16 @@ html[data-ui-motion='none'] .auth-aurora::after {
 /* RFC 4256 keyboard-interactive authentication */
 .auth-challenge-dialog {
   --challenge-color: var(--accent-secondary);
-  width: min(540px, calc(100vw - 32px));
-  max-width: none;
-  max-height: min(
-    760px,
-    calc(
-      var(--visual-viewport-height) -
-      32px -
-      env(safe-area-inset-top) -
-      env(safe-area-inset-bottom)
-    )
-  );
-  margin: auto;
-  padding: 0;
-  color: var(--on-surface);
-  background: transparent;
-  border: 0;
-  overflow: visible;
-}
-
-.auth-challenge-dialog::backdrop {
-  background: var(--modal-overlay);
-  -webkit-backdrop-filter: blur(var(--surface-blur)) saturate(var(--surface-saturate, 100%));
-  backdrop-filter: blur(var(--surface-blur)) saturate(var(--surface-saturate, 100%));
-  animation: app-dialog-backdrop-in var(--motion-normal) ease-out;
-}
-
-.auth-challenge-dialog[open] .auth-challenge-dialog__panel {
-  animation: app-dialog-in var(--motion-normal) var(--spring-ease);
+  --app-modal-width: 540px;
+  --app-modal-height-limit: 760px;
 }
 
 .auth-challenge-dialog__panel {
-  position: relative;
-  max-height: min(
-    760px,
-    calc(
-      var(--visual-viewport-height) -
-      32px -
-      env(safe-area-inset-top) -
-      env(safe-area-inset-bottom)
-    )
-  );
-  padding: 22px;
-  background: var(--bg-surface);
-  border: 1px solid color-mix(in srgb, var(--challenge-color) 50%, var(--border));
-  border-radius: var(--modal-radius);
-  box-shadow: var(--shadow-modal);
-  overflow: auto;
-}
-
-.auth-challenge-dialog__accent {
-  position: absolute;
-  top: 0;
-  left: 0;
-  width: 100%;
-  height: 2px;
-  background: linear-gradient(90deg, transparent, var(--challenge-color), transparent);
-}
-
-.auth-challenge-dialog__header {
-  display: flex;
-  gap: 10px;
-  align-items: center;
-  padding-bottom: 14px;
-  border-bottom: 1px solid var(--border);
+  --app-modal-inset: 22px;
 }
 
 .auth-challenge-dialog__icon {
-  color: var(--challenge-color);
-  font-size: 22px;
   font-variation-settings: "FILL" 1;
-}
-
-.auth-challenge-dialog__title {
-  color: var(--challenge-color);
-  font-size: 14px;
-  font-weight: 700;
-  letter-spacing: 0.04em;
 }
 
 .auth-challenge-dialog__target {
@@ -2248,29 +2304,14 @@ html[data-ui-motion='none'] .auth-aurora::after {
     bottom: max(12px, env(safe-area-inset-bottom));
     width: calc(100vw - 24px - env(safe-area-inset-left) - env(safe-area-inset-right));
   }
-  .app-dialog {
-    width: calc(100vw - 24px);
-  }
-  .app-dialog__panel {
-    padding: 19px 17px;
+  :is(.app-dialog__panel, .auth-challenge-dialog__panel) {
+    --app-modal-inset: 19px 17px;
   }
   .app-dialog__actions {
     flex-direction: column-reverse;
   }
   .app-dialog__button {
     width: 100%;
-  }
-  .auth-challenge-dialog {
-    width: calc(100vw - 24px - env(safe-area-inset-left) - env(safe-area-inset-right));
-    max-height: calc(
-      var(--visual-viewport-height) -
-      24px -
-      env(safe-area-inset-top) -
-      env(safe-area-inset-bottom)
-    );
-  }
-  .auth-challenge-dialog__panel {
-    padding: 19px 17px;
   }
   .auth-challenge-dialog__actions {
     flex-direction: column;
@@ -2296,10 +2337,8 @@ html[data-ui-motion='none'] .auth-aurora::after {
 
 @media (prefers-reduced-motion: reduce) {
   .app-toast,
-  .app-dialog[open] .app-dialog__panel,
-  .app-dialog::backdrop,
-  .auth-challenge-dialog[open] .auth-challenge-dialog__panel,
-  .auth-challenge-dialog::backdrop {
+  .app-modal--motion[open] > .app-modal__panel,
+  .app-modal--motion::backdrop {
     animation: none;
     transition: none;
   }
@@ -2550,6 +2589,8 @@ html[data-ui-motion='none'] .auth-aurora::after {
 
 /* 标签右键菜单：弹簧弹出，transform-origin 跟随左上角锚点 */
 #tab-context-menu {
+  /* Keep the measured width when the menu moves away from the viewport edge. */
+  width: max-content;
   animation: ctx-menu-in var(--motion-fast) var(--spring-ease) backwards;
   transform-origin: top left;
 }
@@ -2814,18 +2855,18 @@ html[data-component-button="soft"] .cyber-button:not(.text-error):hover {
   box-shadow: var(--shadow-card);
 }
 
-html[data-component-card="flat"] :is(.server-card, .cyber-box, .app-dialog__panel) {
+html[data-component-card="flat"] :is(.server-card, .cyber-box) {
   background: var(--bg-surface);
   border-color: transparent;
   box-shadow: none;
 }
 
-html[data-component-card="outlined"] :is(.server-card, .cyber-box, .app-dialog__panel) {
+html[data-component-card="outlined"] :is(.server-card, .cyber-box) {
   border-color: var(--border);
   box-shadow: var(--shadow-card);
 }
 
-html[data-component-card="elevated"] :is(.server-card, .cyber-box, .app-dialog__panel) {
+html[data-component-card="elevated"] :is(.server-card, .cyber-box) {
   background: color-mix(in srgb, var(--bg-surface) 96%, var(--accent) 4%);
   border-color: color-mix(in srgb, var(--border) 72%, transparent);
   box-shadow: var(--shadow-card);
@@ -3122,7 +3163,15 @@ html[data-theme="standard-light"] .theme-segmented-lens {
 }
 
 .drawer-segmented-btn .drawer-btn-icon {
+  /* Center both font glyphs and nested SVGs without an inherited text baseline. */
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 1em;
+  height: 1em;
   font-size: 14px;
+  line-height: 1;
   transition: transform 0.25s cubic-bezier(0.34, 1.56, 0.64, 1);
 }
 
@@ -3191,8 +3240,8 @@ html[data-theme="standard-light"] .drawer-segmented-lens {
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
 }
 
-/* 桌面端悬浮玻璃灵动岛（Glass Dynamic Island） */
-@media (min-width: 768px) {
+/* 桌面端悬浮玻璃灵动岛（Glass Dynamic Island）；触屏平板（<=1180px 且 pointer: coarse）使用移动菜单 */
+@media (min-width: 1181px), (min-width: 768px) and (pointer: fine) {
   .user-space-header-actions #user-theme-selector {
     position: absolute;
     width: 1px;
@@ -3442,8 +3491,8 @@ html[data-ui-style="liquid"] :is(.server-card, .cyber-box) {
    贴合圆角，此处仅为防御性双保险）。
    ⚠️ 绝不可把 overflow 简写写进上面的 :is(.server-card, .cyber-box) 规则：
    `overflow: hidden` 会同时把 overflow-x/overflow-y 置为 hidden，且本选择器
-   特异性高于 Tailwind 的 .overflow-y-auto。而 #ai-model-menu（AI 模型下拉）与
-   分享管理列表都带有 .cyber-box 并依赖 overflow-y-auto 滚动，一旦被改成 hidden，
+   特异性高于 Tailwind 的 .overflow-y-auto。而 #ai-model-menu（AI 模型下拉）
+   带有 .cyber-box 并依赖 overflow-y-auto 滚动，一旦被改成 hidden，
    long 列表即无法滚动 / 无法选择（v2.3.0 回归缺陷）。
    另：唯一需要裁剪的 .theme-accent-line 在非 cyberpunk 风格下为 opacity:0，
    故 Liquid Glass 下对 .cyber-box 本就不需要任何裁剪。 */
@@ -3505,17 +3554,6 @@ html[data-ui-style="liquid"] .server-card:active {
   }
 }
 
-html[data-ui-style="liquid"] :is(.app-dialog__panel, .remote-editor__panel, .auth-challenge-dialog__panel) {
-  background: color-mix(in srgb, var(--bg-surface) 60%, rgba(255, 255, 255, 0.35));
-  -webkit-backdrop-filter: blur(32px) saturate(200%) contrast(115%) brightness(108%);
-  backdrop-filter: blur(32px) saturate(200%) contrast(115%) brightness(108%);
-  border: 1px solid rgba(255, 255, 255, 0.55);
-  border-top-color: rgba(255, 255, 255, 1);
-  border-bottom-color: rgba(255, 255, 255, 0.25);
-  border-radius: var(--modal-radius);
-  box-shadow: var(--shadow-modal);
-}
-
 html[data-ui-style="liquid"] :is(#agent-panel, #sftp-panel, #snippet-panel) {
   background: color-mix(in srgb, var(--bg-surface) 15%, rgba(255, 255, 255, 0.78));
   -webkit-backdrop-filter: blur(32px) saturate(200%) contrast(115%) brightness(106%);
@@ -3526,8 +3564,8 @@ html[data-ui-style="liquid"] :is(#agent-panel, #sftp-panel, #snippet-panel) {
     inset 1px 0 0 0 rgba(255, 255, 255, 1);
 }
 
-/* 三大抽屉面板统一高光微透明 Header */
-html[data-ui-style="liquid"] :is(#agent-panel, #sftp-panel, #snippet-panel) :is(.agent-panel-header, .sftp-panel-header) {
+/* SFTP/命令抽屉继续使用独立标题栏；Agent 与 MCP 共用弹窗标题样式。 */
+html[data-ui-style="liquid"] :is(#sftp-panel, #snippet-panel) .sftp-panel-header {
   background: color-mix(in srgb, var(--bg-surface) 25%, rgba(255, 255, 255, 0.5));
   border-bottom: 1px solid rgba(0, 0, 0, 0.06);
 }
@@ -3771,7 +3809,9 @@ html[data-ui-motion="none"] :is(.flicker, .scanlines, .scanline) {
   .server-card,
   .cyber-button,
   .connect-btn,
-  .tab-item {
+  .terminal-input,
+  .tab-item,
+  .app-dialog__panel {
     transition: none !important;
   }
 }
@@ -4676,14 +4716,18 @@ html[data-ui-motion="none"] :is(.flicker, .scanlines, .scanline) {
 
 /* ==================== SFTP 操作栏（全局：桌面面板 420~600px、移动/平板全屏） ====================
    按钮禁止压缩换行：WebKit 对嵌套 flex 的内在尺寸计算会把 CJK 标签
-   压成单字竖排；空间不足时整栏横向滚动（滚动条隐藏，触摸可滑） */
+   压成单字竖排。固定操作与滚动工具并排，避免文字从留白或玻璃背景下透出。 */
 .sftp-panel-actions {
+  overflow: hidden;
+}
+
+.sftp-actions-scroll {
   overflow-x: auto;
   overscroll-behavior-x: contain;
   scrollbar-width: none;
 }
 
-.sftp-panel-actions::-webkit-scrollbar {
+.sftp-actions-scroll::-webkit-scrollbar {
   display: none;
 }
 
@@ -4699,6 +4743,31 @@ html[data-ui-motion="none"] :is(.flicker, .scanlines, .scanline) {
 /* ==================== Responsive Adaptations ==================== */
 
 @media (max-width: 767px), (max-width: 1180px) and (pointer: coarse) {
+  /* Mobile Liquid Glass: readable surfaces, not overlapping text layers.
+     Inherit from body so the inline theme palette, desktop and custom themes stay untouched. */
+  html[data-theme="liquid-glass"] body {
+    --bg-surface: rgba(250, 252, 255, 0.98);
+    --bg-elevated: #ffffff;
+  }
+
+  /* These surfaces otherwise use their own translucent color-mix, or the desktop toolbar
+     material on coarse-pointer tablets. Keep the glass edges/shadows and page background. */
+  html[data-theme="liquid-glass"] body :is(
+    #sftp-panel,
+    #snippet-panel,
+    #tab-context-menu,
+    #ai-model-menu,
+    .user-space-header-actions
+  ) {
+    background: var(--bg-elevated);
+  }
+
+  /* 移动端弹窗面板已是纯白不透明底色，内部控件无需再对纯白背景做软件 backdrop blur */
+  html[data-theme="liquid-glass"] body .app-modal__panel :is(.terminal-input, .cyber-button:not(.text-error)) {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
   .mobile-only:not(.hidden) {
     display: flex;
   }
@@ -4894,10 +4963,6 @@ html[data-ui-motion="none"] :is(.flicker, .scanlines, .scanline) {
     white-space: nowrap;
   }
 
-  .user-space-footer-url {
-    display: none;
-  }
-
   .responsive-modal {
     align-items: center;
     padding-top: max(12px, env(safe-area-inset-top));
@@ -4980,6 +5045,11 @@ html[data-ui-motion="none"] :is(.flicker, .scanlines, .scanline) {
   /* hidden→flex 切换自动重播的入场动效（弹簧，一次性） */
   .mobile-more-menu:not(.hidden) {
     animation: mobile-menu-in var(--motion-normal) var(--spring-ease) backwards;
+  }
+
+  /* Scroll the menu, never squeeze the theme/font controls into neighbouring rows. */
+  .mobile-more-menu > * {
+    flex-shrink: 0;
   }
 
   .mobile-more-menu > button,
@@ -5132,10 +5202,38 @@ html[data-ui-motion="none"] :is(.flicker, .scanlines, .scanline) {
     display: none;
   }
 
+  .mobile-selection-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    padding: 4px 6px;
+    overflow-x: auto;
+  }
+  .mobile-selection-actions > button { flex: 1 0 auto; }
+  .mobile-selection-actions.hidden,
+  .mobile-selection-actions > button.hidden,
+  .mobile-terminal-toolbar-scroll.hidden { display: none; }
+
+  .mobile-font-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 8px;
+    font-size: 12px;
+  }
+  .mobile-font-controls > span { flex: 0 0 100%; }
+  .mobile-font-controls button { min-width: 44px; min-height: 44px; border-radius: var(--control-radius); }
+  .mobile-font-controls output { flex: 1; text-align: center; font-variant-numeric: tabular-nums; }
+  .mobile-font-controls button[aria-pressed='true'] { color: var(--accent); background: var(--accent-bg); }
+  .mobile-font-controls button:disabled,
+  .mobile-terminal-toolbar button:disabled { opacity: 0.45; }
+
   .mobile-terminal-toolbar button {
     display: inline-flex;
-    min-width: 42px;
-    height: 40px;
+    min-width: 44px;
+    height: 44px;
     flex: 0 0 auto;
     align-items: center;
     justify-content: center;
@@ -5180,14 +5278,10 @@ html[data-ui-motion="none"] :is(.flicker, .scanlines, .scanline) {
     padding-right: max(12px, env(safe-area-inset-right));
   }
 
-  /* 头部右侧按钮组收紧，为标题腾出空间 */
+  /* Keep action widths intact; the title can truncate instead of clipping the back button. */
   .agent-panel-header > div:last-child {
     gap: 4px;
-  }
-
-  .agent-panel-title {
-    font-size: 11px;
-    letter-spacing: 0.02em;
+    flex-shrink: 0;
   }
 
   .agent-mode-btn {
@@ -5232,7 +5326,19 @@ html[data-ui-motion="none"] :is(.flicker, .scanlines, .scanline) {
     display: none;
   }
 
-  /* 快捷提示词方块：移动端换行自适应铺满，不再横向滚动裁切 */
+  /* At extra-narrow widths, keep the arrow and full accessible name without squeezing the label. */
+  @media (max-width: 380px) {
+    .agent-header-btn .agent-back-label {
+      display: none;
+    }
+  }
+
+  /* Hide only generic suggestions; keep the interrupted-task recovery action usable. */
+  #agent-quick-chips > [data-prompt-key],
+  #agent-quick-chips:not(:has(#agent-resume-task-chip)) {
+    display: none;
+  }
+
   #agent-quick-chips {
     flex-wrap: wrap;
     row-gap: 6px;
@@ -5291,8 +5397,35 @@ html[data-ui-motion="none"] :is(.flicker, .scanlines, .scanline) {
   }
 
   .sftp-panel-actions button {
-    min-height: 40px;
+    min-height: 44px;
   }
+  .sftp-touch-actions {
+    gap: 4px;
+    flex-shrink: 0;
+    padding-right: 6px;
+    border-right: 1px solid var(--border-strong);
+  }
+  .sftp-touch-actions button {
+    min-width: 44px;
+    padding: 0 8px;
+    border-radius: var(--control-radius);
+    white-space: nowrap;
+    font-size: 12px;
+    color: var(--accent);
+  }
+  .sftp-touch-actions button:disabled { opacity: 0.4; }
+  #sftp-multi-btn[aria-pressed='true'] { background: var(--accent-bg); }
+  .sftp-entry { min-height: 44px; }
+  #tab-context-menu { max-width: calc(100vw - 16px); }
+  #tab-context-menu button { min-height: 44px; }
+  #sftp-close-btn,
+  #sftp-transfer-cancel-btn { min-width: 44px; min-height: 44px; }
+  .tab-close,
+  .tab-new-btn { min-width: 44px; }
+  #tab-bar { min-height: 44px; height: 44px; }
+  .tab-item,
+  .tab-close,
+  .tab-new-btn { min-height: 44px; }
 
   .ask-ai-selection-float {
     max-width: calc(100vw - 24px);
@@ -5377,60 +5510,20 @@ html[data-ui-motion="none"] :is(.flicker, .scanlines, .scanline) {
 /* SFTP 在线编辑器（CodeMirror 模态） */
 .remote-editor {
   --editor-color: var(--accent);
-  width: min(1100px, calc(100vw - 24px));
-  max-width: none;
-  height: min(
-    760px,
-    calc(
-      var(--visual-viewport-height) -
-      24px -
-      env(safe-area-inset-top) -
-      env(safe-area-inset-bottom)
-    )
-  );
-  margin: auto;
-  padding: 0;
-  color: var(--on-surface);
-  background: transparent;
-  border: 0;
-  overflow: visible;
-}
-
-.remote-editor::backdrop {
-  background: var(--modal-overlay);
-  -webkit-backdrop-filter: blur(var(--surface-blur)) saturate(var(--surface-saturate, 100%));
-  backdrop-filter: blur(var(--surface-blur)) saturate(var(--surface-saturate, 100%));
-  animation: app-dialog-backdrop-in var(--motion-normal) ease-out;
-}
-
-.remote-editor[open] .remote-editor__panel {
-  animation: app-dialog-in var(--motion-normal) ease-out;
+  --app-modal-width: 1100px;
+  --app-modal-height-limit: 760px;
+  --app-modal-gutter: 12px;
+  --app-modal-panel-overflow: hidden;
+  height: var(--app-modal-height-limit);
 }
 
 .remote-editor__panel {
   display: flex;
   flex-direction: column;
-  width: 100%;
   height: 100%;
-  background: var(--bg-surface);
-  border: 1px solid color-mix(in srgb, var(--editor-color) 50%, var(--border));
-  border-radius: var(--modal-radius);
-  box-shadow: var(--shadow-modal);
-  overflow: hidden;
-}
-
-.remote-editor__header {
-  display: flex;
-  gap: 10px;
-  align-items: center;
-  padding: 11px 16px;
-  background: var(--bg-elevated);
-  border-bottom: 1px solid var(--border);
 }
 
 .remote-editor__icon {
-  color: var(--editor-color);
-  font-size: 20px;
   font-variation-settings: "FILL" 1;
 }
 
@@ -5443,9 +5536,6 @@ html[data-ui-motion="none"] :is(.flicker, .scanlines, .scanline) {
 }
 
 .remote-editor__title {
-  color: var(--on-surface);
-  font-size: 13px;
-  font-weight: 700;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -5458,26 +5548,6 @@ html[data-ui-motion="none"] :is(.flicker, .scanlines, .scanline) {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-
-.remote-editor__close {
-  display: flex;
-  flex-shrink: 0;
-  padding: 4px;
-  color: var(--text-muted);
-  background: transparent;
-  border: 0;
-  cursor: pointer;
-  transition: color var(--motion-fast) ease;
-}
-
-.remote-editor__close .material-symbols-outlined {
-  font-size: 20px;
-  line-height: 1;
-}
-
-.remote-editor__close:hover {
-  color: var(--on-surface);
 }
 
 .remote-editor__notice {
@@ -5647,26 +5717,12 @@ html[data-ui-motion="none"] :is(.flicker, .scanlines, .scanline) {
 /* 移动端适配：窄屏近全屏 + 安全区 + 触摸目标（对齐 auth-challenge-dialog 先例） */
 @media (max-width: 520px) {
   .remote-editor {
-    width: calc(100vw - 16px - env(safe-area-inset-left) - env(safe-area-inset-right));
-    height: calc(
-      var(--visual-viewport-height) -
-      16px -
-      env(safe-area-inset-top) -
-      env(safe-area-inset-bottom)
-    );
+    --app-modal-gutter: 8px;
+    --app-modal-height-limit: 100dvh;
   }
 
   .remote-editor__header {
-    padding: 9px 12px;
-  }
-
-  .remote-editor__close {
-    width: 44px;
-    height: 44px;
-    padding: 0;
-    margin: -6px;
-    align-items: center;
-    justify-content: center;
+    padding-inline: 12px;
   }
 
   .remote-editor__footer {
@@ -5807,6 +5863,155 @@ html[data-ui-motion="none"] :is(.flicker, .scanlines, .scanline) {
 #mobile-shortcut-custom-label {
   width: 96px;
   flex: 0 0 96px;
+}
+
+html[data-rdp-entry] #app-loading { display: none; }
+.ssh-endpoint-fields[hidden] { display: none; }
+/* Keep the WebRTC action in the connection column, not in a full-width modal row. */
+.rdp-host-group > .ssh-host-field { display: block; }
+.rdp-host-group > .rdp-connector-action:not([hidden]) { margin-top: .375rem; }
+.rdp-connector-action { min-height: 32px; max-width: 100%; padding: .25rem .65rem; font-size: .8125rem; }
+.rdp-connector-action:disabled { opacity: .55; cursor: default; }
+.rdp-connector-details:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: .375rem .75rem; }
+.rdp-connector-details > p { flex: 1 1 12rem; }
+@media (pointer: coarse), (max-width: 520px) {
+  .rdp-connector-action { min-height: 44px; }
+}
+.rdp-connector-dialog { --app-modal-width: 29rem; }
+.rdp-connector-dialog p { margin: .65rem 0; line-height: 1.55; overflow-wrap: anywhere; }
+.rdp-connector-dialog :is(.rdp-connector-device, .rdp-connector-preview, .rdp-connector-help) {
+  color: var(--on-surface-variant);
+  font-size: .8125rem;
+}
+.rdp-connector-device { font-weight: 600; }
+.rdp-connector-help > summary { cursor: pointer; width: fit-content; }
+.rdp-connector-help > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.rdp-connector-dialog code { overflow-wrap: anywhere; }
+.rdp-connector-dialog [role="status"] { color: var(--accent); font-weight: 600; font-size: .8125rem; }
+.rdp-connector-dialog [role="alert"] { color: var(--error); }
+.rdp-connector-dialog :is([role="status"], [role="alert"]):empty { margin: 0; }
+.rdp-connector-actions { margin-top: .9rem; }
+@media (pointer: coarse), (max-width: 520px) {
+  .rdp-connector-help > summary { min-height: 44px; align-content: center; }
+}
+.rdp-workspace[open] {
+  position: fixed; inset: 0; width: 100%; height: 100dvh; max-width: none; max-height: none;
+  margin: 0; padding: 0; border: 0; display: flex; flex-direction: column;
+  background: var(--bg); color: var(--text); overflow: hidden;
+}
+.rdp-workspace header {
+  position: relative; z-index: 1;
+  display: flex; flex: none; align-items: center; gap: clamp(.25rem, 1vw, .75rem);
+  padding: .4rem max(.8rem, env(safe-area-inset-right)) .4rem max(.8rem, env(safe-area-inset-left));
+  border-bottom: 1px solid var(--border); background: var(--bg-elevated); color: var(--accent);
+}
+.rdp-workspace header h1 {
+  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 1rem; font-weight: bold;
+}
+.rdp-workspace header button { flex: none; min-height: 40px; padding: 0 clamp(.4rem, 1.5vw, .9rem); }
+.rdp-shell { flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--bg); }
+.rdp-shell:fullscreen { width: 100%; height: 100%; }
+.rdp-latency { min-width: 2rem; }
+.rdp-latency > summary {
+  display: flex; align-items: center; justify-content: center; gap: .25rem;
+  min-height: 40px; padding-inline: .25rem; border-radius: var(--control-radius);
+  font: 12px/1.25 ui-monospace, monospace; font-variant-numeric: tabular-nums;
+  color: var(--text-muted); cursor: pointer; list-style: none;
+}
+.rdp-latency > summary::-webkit-details-marker { display: none; }
+.rdp-latency > summary > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rdp-latency > summary::after {
+  content: ''; flex: none; width: .4rem; height: .4rem; margin-block-end: .2rem;
+  border: solid currentColor; border-width: 0 1px 1px 0; transform: rotate(45deg);
+}
+.rdp-latency[open] > summary::after { transform: rotate(225deg); margin-block-end: -.2rem; }
+.rdp-latency > summary:hover, .rdp-latency[open] > summary { background: var(--accent-bg); color: var(--accent); }
+.rdp-latency > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.rdp-latency-panel {
+  position: absolute; inset-block-start: calc(100% + 4px); inset-inline-end: max(.8rem, env(safe-area-inset-right));
+  width: min(22rem, calc(100% - max(.8rem, env(safe-area-inset-left)) - max(.8rem, env(safe-area-inset-right))));
+  max-height: calc(100dvh - 64px - env(safe-area-inset-bottom)); overflow: auto; overscroll-behavior: contain;
+  background: var(--app-modal-fill); color: var(--on-surface); border: 1px solid var(--border-strong);
+  border-radius: var(--control-radius); box-shadow: var(--shadow-floating); padding: .65rem .85rem;
+  font-size: .8125rem; line-height: 1.5;
+}
+.rdp-latency-title { font-weight: 700; margin-bottom: .35rem; }
+.rdp-latency-panel dl > div:not([hidden]) {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .5rem; padding-block: .15rem;
+}
+.rdp-latency-panel dd { font: .8125rem/1.5 ui-monospace, monospace; text-align: end; white-space: nowrap; }
+.rdp-latency-hint {
+  margin-top: .5rem; padding-top: .5rem; border-top: 1px solid var(--border); color: var(--on-surface-variant);
+  font-size: .75rem;
+}
+@media (pointer: coarse), (max-width: 520px) {
+  .rdp-latency { min-width: 44px; }
+  .rdp-latency > summary { min-height: 44px; font-size: 11px; }
+}
+.rdp-resolution {
+  flex: none; max-width: min(10rem, 33vw); min-height: 40px;
+  padding-inline-start: .35rem; border: 1px solid var(--border); border-radius: 5px;
+  background: var(--bg); color: var(--text); font-size: .8125rem;
+}
+.rdp-shell:fullscreen header { padding-block: 1px; }
+@media (pointer: fine) {
+  .rdp-shell:fullscreen header :is(button, select, summary) { min-height: 28px; padding-block: 0; }
+}
+/* Fit the whole Windows canvas below the toolbar. Fullscreen itself does not resize
+   the running iframe; an explicit resolution selection may change its logical size. */
+.rdp-shell:fullscreen .rdp-viewport iframe {
+  top: 0; left: 0; transform-origin: top left; transform: var(--rdp-fill-transform, none);
+}
+.rdp-viewport { flex: 1; min-height: 0; position: relative; overflow: hidden; background: #080808; }
+.rdp-viewport iframe {
+  position: absolute; top: 50%; left: 50%; width: 100%; height: 100%; border: 0;
+  transform: translate(-50%, -50%) scale(var(--rdp-scale, 1));
+}
+.server-kind-switch:not(.hidden) {
+  display: inline-grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-self: stretch;
+  flex-shrink: 0;
+  width: 100%;
+  max-width: 100%;
+  margin-top: 12px;
+  padding: 3px;
+  gap: 3px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-hover, transparent);
+}
+.server-kind-switch button {
+  min-height: 40px;
+  padding: 0.45rem 1rem;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  color: var(--text-muted);
+  font-size: 0.8125rem;
+  font-weight: 600;
+  line-height: 1.2;
+  text-align: center;
+}
+.server-kind-switch button[aria-pressed='true'] {
+  border-color: var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--accent);
+}
+.server-kind-switch button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.server-kind-fields {
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.server-kind-fields [hidden] { display: none; }
+.rdp-tunnel-fields > label { margin-top: 12px; }
+@media (max-width: 520px), (pointer: coarse) {
+  .server-kind-switch button { min-height: 44px; }
 }
 
 
